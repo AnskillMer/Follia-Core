@@ -1,0 +1,16 @@
+# Follia's first image is based on the upstream minimal Redox configuration.
+# The build script installs this file next to minimal.toml in the Redox tree.
+include = ["minimal.toml"]
+
+[[files]]
+path = "/etc/hostname"
+data = "follia"
+
+[[files]]
+path = "/usr/lib/os-release"
+data = """
+PRETTY_NAME="Follia OS (Redox-based development image)"
+NAME="Follia OS"
+ID=follia
+ID_LIKE=redox-os
+"""

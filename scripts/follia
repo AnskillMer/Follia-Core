@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+redox_dir="$root_dir/work/redox"
+redox_revision=be3657b38b7a6b0115af405e5229d6ad55c49269
+
+usage() {
+    printf 'Usage: %s {prepare|build|run}\n' "$0" >&2
+}
+
+if [[ $# != 1 ]]; then
+    usage
+    exit 2
+fi
+case "$1" in
+    prepare|build|run) ;;
+    *) usage; exit 2 ;;
+esac
+
+if [[ ! -e "$redox_dir" ]]; then
+    mkdir -p "$(dirname "$redox_dir")"
+    git clone https://gitlab.redox-os.org/redox-os/redox.git "$redox_dir"
+    git -C "$redox_dir" checkout --detach "$redox_revision"
+fi
+
+if [[ ! -d "$redox_dir/.git" ]] || [[ $(git -C "$redox_dir" rev-parse HEAD) != "$redox_revision" ]]; then
+    printf 'Expected a Redox checkout at %s at revision %s.\n' "$redox_dir" "$redox_revision" >&2
+    exit 1
+fi
+
+# This generated config is ignored by the upstream checkout. Avoid touching it
+# when unchanged so make can reuse its image and package cache.
+config_target="$redox_dir/config/my_follia.toml"
+if ! cmp -s "$root_dir/config/follia.toml" "$config_target"; then
+    cp "$root_dir/config/follia.toml" "$config_target"
+fi
+
+case "$1" in
+    prepare) printf 'Redox source prepared at %s\n' "$redox_dir" ;;
+    build) cd "$redox_dir"; exec make ARCH=x86_64 CONFIG_NAME=my_follia REPO_BINARY=1 all ;;
+    run) cd "$redox_dir"; exec make ARCH=x86_64 CONFIG_NAME=my_follia REPO_BINARY=1 qemu kvm=no ;;
+esac

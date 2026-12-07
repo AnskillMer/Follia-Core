@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Create a Follia development disk from the verified Redox desktop image.
+set -euo pipefail
+
+expected_sha=39658220fe69c10b2c87a25b39d0b50b60f1a3e7598a482ac14173f3234f2cbe
+if [[ $# != 2 ]]; then
+    printf 'Usage: %s redox-desktop.img.zst output.img\n' "$0" >&2
+    exit 2
+fi
+source_image=$1
+output_image=$2
+for tool in sha256sum zstd redoxfs fusermount3 mountpoint awk; do
+    if ! command -v "$tool" >/dev/null; then
+        printf 'Missing required tool: %s\n' "$tool" >&2
+        exit 1
+    fi
+done
+if [[ -e "$output_image" || -L "$output_image" ]]; then
+    printf 'Output already exists: %s\n' "$output_image" >&2
+    exit 1
+fi
+actual_sha=$(sha256sum -- "$source_image")
+if [[ ${actual_sha%% *} != "$expected_sha" ]]; then
+    printf 'The input does not match the expected Redox desktop image.\n' >&2
+    exit 1
+fi
+output_dir=$(dirname -- "$output_image")
+tmp_dir=$(mktemp -d "$output_dir/.follia-image.XXXXXXXX")
+mount_dir="$tmp_dir/mount"
+cleanup() {
+    if mountpoint -q "$mount_dir"; then
+        if ! fusermount3 -u "$mount_dir"; then
+            printf 'Could not unmount %s; temporary files preserved.\n' "$mount_dir" >&2
+            return 1
+        fi
+    fi
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+mkdir "$mount_dir"
+zstd -d -c -- "$source_image" > "$tmp_dir/disk.img"
+redoxfs "$tmp_dir/disk.img" "$mount_dir"
+for _ in {1..50}; do
+    if mountpoint -q "$mount_dir"; then break; fi
+    sleep 0.1
+done
+if ! mountpoint -q "$mount_dir"; then
+    printf 'RedoxFS did not mount the image.\n' >&2
+    exit 1
+fi
+if [[ ! -f "$mount_dir/etc/hostname" || -L "$mount_dir/etc/hostname" || ! -f "$mount_dir/usr/lib/os-release" || -L "$mount_dir/usr/lib/os-release" ]]; then
+    printf 'Image does not have the expected Redox system files.\n' >&2
+    exit 1
+fi
+printf 'follia\n' > "$mount_dir/etc/hostname"
+awk '!/^(PRETTY_NAME|NAME|ID|ID_LIKE)=/' "$mount_dir/usr/lib/os-release" > "$tmp_dir/os-release"
+printf '%s\n' 'PRETTY_NAME="Follia OS (Redox-based development image)"' 'NAME="Follia OS"' 'ID=follia' 'ID_LIKE=redox-os' >> "$tmp_dir/os-release"
+cat "$tmp_dir/os-release" > "$mount_dir/usr/lib/os-release"
+fusermount3 -u "$mount_dir"
+# Hard-linking atomically refuses to replace an existing output.
+ln -T -- "$tmp_dir/disk.img" "$output_image"
+printf 'Created %s\n' "$output_image"
