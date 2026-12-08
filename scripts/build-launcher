@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Build the Follia panel using the libraries from the verified Redox image.
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    printf 'Usage: %s redox-desktop.img.zst output-launcher\n' "$0" >&2
+    exit 2
+fi
+source_image=$1
+output=$2
+root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+expected_sha=39658220fe69c10b2c87a25b39d0b50b60f1a3e7598a482ac14173f3234f2cbe
+orbutils_revision=380995d3e29453dbc6e8a30b39fccf085b07f6ee
+for tool in git cargo rustup clang ld.bfd sha256sum zstd redoxfs fusermount3 mountpoint; do
+    if ! command -v "$tool" >/dev/null; then
+        printf 'Missing required tool: %s\n' "$tool" >&2
+        exit 1
+    fi
+done
+if [[ -e "$output" || -L "$output" ]]; then
+    printf 'Output already exists: %s\n' "$output" >&2
+    exit 1
+fi
+actual_sha=$(sha256sum -- "$source_image")
+if [[ ${actual_sha%% *} != "$expected_sha" ]]; then
+    printf 'The input does not match the expected Redox desktop image.\n' >&2
+    exit 1
+fi
+output_dir=$(cd -- "$(dirname -- "$output")" && pwd)
+tmp_dir=$(mktemp -d "$output_dir/.follia-launcher.XXXXXXXX")
+mount_dir="$tmp_dir/mount"
+cleanup() {
+    if mountpoint -q "$mount_dir"; then
+        if ! fusermount3 -u "$mount_dir"; then
+            printf 'Could not unmount %s; temporary files preserved.\n' "$mount_dir" >&2
+            return 1
+        fi
+    fi
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+mkdir "$mount_dir"
+zstd -d -c -- "$source_image" > "$tmp_dir/disk.img"
+redoxfs "$tmp_dir/disk.img" "$mount_dir"
+for _ in {1..50}; do
+    if mountpoint -q "$mount_dir"; then break; fi
+    sleep 0.1
+done
+if ! mountpoint -q "$mount_dir"; then
+    printf 'RedoxFS did not mount the image.\n' >&2
+    exit 1
+fi
+mkdir -p "$tmp_dir/sysroot/usr"
+cp -a "$mount_dir/usr/lib" "$mount_dir/usr/include" "$tmp_dir/sysroot/usr/"
+fusermount3 -u "$mount_dir"
+if [[ ! -e "$tmp_dir/sysroot/usr/lib/libgcc.so" ]]; then
+    ln -s libgcc_s.so.1 "$tmp_dir/sysroot/usr/lib/libgcc.so"
+fi
+# Rust's target uses a C compiler driver for linking. The image supplies relibc;
+# keeping -nostdlib prevents the host glibc startup files from being included.
+cat > "$tmp_dir/redox-cc" <<'WRAPPER'
+#!/usr/bin/env bash
+exec clang --target=x86_64-unknown-redox -fuse-ld=bfd -nostdlib \
+    -L"$FOLLIA_SYSROOT/usr/lib" -Wl,--dynamic-linker,/lib/ld64.so.1 \
+    "$FOLLIA_SYSROOT/usr/lib/crt0.o" "$@"
+WRAPPER
+chmod +x "$tmp_dir/redox-cc"
+git init -q "$tmp_dir/orbutils"
+git -C "$tmp_dir/orbutils" fetch --depth=1 https://gitlab.redox-os.org/redox-os/orbutils.git "$orbutils_revision"
+git -C "$tmp_dir/orbutils" checkout -q --detach FETCH_HEAD
+git -C "$tmp_dir/orbutils" apply "$root_dir/patches/orbutils/follia.patch"
+(
+    cd "$tmp_dir/orbutils"
+    export RUSTUP_TOOLCHAIN=nightly-2026-05-24
+    export FOLLIA_SYSROOT="$tmp_dir/sysroot"
+    export CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER="$tmp_dir/redox-cc"
+    export RUSTFLAGS='-C target-feature=-crt-static'
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+    cargo build --locked --release -p launcher --target x86_64-unknown-redox
+)
+cp "$tmp_dir/orbutils/target/x86_64-unknown-redox/release/launcher" "$tmp_dir/launcher"
+chmod 755 "$tmp_dir/launcher"
+ln -T -- "$tmp_dir/launcher" "$output"
+printf 'Created %s\n' "$output"

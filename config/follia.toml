@@ -14,3 +14,23 @@ NAME="Follia OS"
 ID=follia
 ID_LIKE=redox-os
 """
+
+[[files]]
+path = "/etc/issue"
+postinstall = true
+data = """
+######### Follia OS ##########
+# Login with the following:  #
+# `user`                     #
+# `root`:`password`          #
+##############################
+
+"""
+
+[[files]]
+path = "/etc/motd"
+postinstall = true
+data = """
+Welcome to Follia OS!
+
+"""

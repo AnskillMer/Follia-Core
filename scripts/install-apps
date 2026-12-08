@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Install the Follia applications in a copy of an existing Follia disk.
+set -euo pipefail
+if [[ $# != 3 ]]; then
+    printf 'Usage: %s input.img output.img apps-directory\n' "$0" >&2
+    exit 2
+fi
+source_image=$1
+output_image=$2
+apps_dir=$3
+root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+for tool in redoxfs fusermount3 mountpoint grep; do
+    if ! command -v "$tool" >/dev/null; then printf 'Missing tool: %s\n' "$tool" >&2; exit 1; fi
+done
+for app in follia-files follia-edit; do
+    if [[ ! -f "$apps_dir/$app" || ! -x "$apps_dir/$app" ]]; then printf 'Missing executable: %s\n' "$apps_dir/$app" >&2; exit 1; fi
+done
+for asset in files.launcher edit.launcher files.png edit.png; do
+    if [[ ! -f "$root_dir/assets/apps/$asset" ]]; then printf 'Missing asset: %s\n' "$asset" >&2; exit 1; fi
+done
+if [[ -e "$output_image" || -L "$output_image" ]]; then printf 'Output already exists: %s\n' "$output_image" >&2; exit 1; fi
+output_dir=$(dirname -- "$output_image")
+tmp_dir=$(mktemp -d "$output_dir/.follia-apps.XXXXXXXX")
+mount_dir="$tmp_dir/mount"
+cleanup() {
+    if mountpoint -q "$mount_dir" && ! fusermount3 -u "$mount_dir"; then
+        printf 'Could not unmount %s; temporary files preserved.\n' "$mount_dir" >&2
+        return 1
+    fi
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+mkdir "$mount_dir"
+cp --reflink=auto -- "$source_image" "$tmp_dir/disk.img"
+redoxfs "$tmp_dir/disk.img" "$mount_dir"
+for _ in {1..50}; do if mountpoint -q "$mount_dir"; then break; fi; sleep 0.1; done
+if ! mountpoint -q "$mount_dir"; then printf 'RedoxFS did not mount the image.\n' >&2; exit 1; fi
+if [[ ! -f "$mount_dir/usr/lib/os-release" ]] || ! grep -q '^ID=follia$' "$mount_dir/usr/lib/os-release"; then
+    printf 'Input is not a Follia image.\n' >&2; exit 1
+fi
+for target in usr/share/ui/apps/20_cosmic-files usr/share/ui/apps/30_cosmic-edit; do
+    if [[ ! -f "$mount_dir/$target" || -L "$mount_dir/$target" ]]; then printf 'Missing expected launcher: %s\n' "$target" >&2; exit 1; fi
+done
+for app in follia-files follia-edit; do
+    if [[ -e "$mount_dir/usr/bin/$app" || -L "$mount_dir/usr/bin/$app" ]]; then printf 'Application already exists: %s\n' "$app" >&2; exit 1; fi
+done
+mkdir -p "$mount_dir/usr/share/follia/legacy-apps"
+install -m 644 "$mount_dir/usr/share/ui/apps/20_cosmic-files" "$mount_dir/usr/share/follia/legacy-apps/20_cosmic-files"
+install -m 644 "$mount_dir/usr/share/ui/apps/30_cosmic-edit" "$mount_dir/usr/share/follia/legacy-apps/30_cosmic-edit"
+install -m 755 "$apps_dir/follia-files" "$apps_dir/follia-edit" "$mount_dir/usr/bin/"
+install -m 644 "$root_dir/assets/apps/files.png" "$mount_dir/usr/share/icons/apps/follia-files.png"
+install -m 644 "$root_dir/assets/apps/edit.png" "$mount_dir/usr/share/icons/apps/follia-edit.png"
+cat "$root_dir/assets/apps/files.launcher" > "$mount_dir/usr/share/ui/apps/20_cosmic-files"
+cat "$root_dir/assets/apps/edit.launcher" > "$mount_dir/usr/share/ui/apps/30_cosmic-edit"
+fusermount3 -u "$mount_dir"
+ln -T -- "$tmp_dir/disk.img" "$output_image"
+printf 'Created %s\n' "$output_image"

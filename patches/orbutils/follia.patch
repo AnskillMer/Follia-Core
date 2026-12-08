@@ -1,0 +1,113 @@
+diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index 954ed2f..b75f4b4 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -48,6 +48,40 @@ fn icon_small_size() -> i32 {
+     32 * SCALE.load(Ordering::Relaxed) as i32
+ }
+ 
++fn icon_row_origin(screen_width: u32, row_width: u32, clock_space: u32) -> i32 {
++    if row_width > screen_width.saturating_sub(clock_space.saturating_mul(2)) {
++        0
++    } else {
++        (screen_width.saturating_sub(row_width) / 2) as i32
++    }
++}
++
++fn menu_origin(screen_width: u32, start_x: i32, start_width: u32, menu_width: u32) -> i32 {
++    let centered = start_x.saturating_add((start_width / 2) as i32)
++        .saturating_sub((menu_width / 2) as i32);
++    centered.clamp(0, screen_width.saturating_sub(menu_width) as i32)
++}
++
++#[cfg(test)]
++mod layout_tests {
++    use super::{icon_row_origin, menu_origin};
++
++    #[test]
++    fn centers_icons_when_there_is_room_for_the_clock() {
++        assert_eq!(icon_row_origin(1280, 240, 120), 520);
++        assert_eq!(icon_row_origin(320, 240, 120), 0);
++        assert_eq!(icon_row_origin(100, 240, 120), 0);
++    }
++
++    #[test]
++    fn positions_menu_near_start_and_within_screen() {
++        assert_eq!(menu_origin(1280, 520, 48, 200), 444);
++        assert_eq!(menu_origin(1280, 0, 48, 200), 0);
++        assert_eq!(menu_origin(800, 790, 48, 200), 600);
++        assert_eq!(menu_origin(100, 0, 48, 200), 0);
++    }
++}
++
+ #[cfg(target_os = "redox")]
+ static UI_PATH: &'static str = "/usr/share/ui";
+ 
+@@ -272,6 +306,14 @@ struct Bar {
+ }
+ 
+ impl Bar {
++    fn icons_origin(&mut self) -> i32 {
++        let width = self.packages.iter_mut().fold(
++            self.start.as_ref().map_or(0, |icon| icon.width()),
++            |width, package| width.saturating_add(package.icon.image().width()),
++        );
++        icon_row_origin(self.width, width, (font_size() as u32).saturating_mul(8))
++    }
++
+     fn new(width: u32, height: u32) -> Bar {
+         let all_packages = get_packages();
+ 
+@@ -389,7 +431,7 @@ impl Bar {
+     fn draw(&mut self) {
+         self.window.set(BAR_COLOR);
+ 
+-        let mut x = 0;
++        let mut x = self.icons_origin();
+         let mut y = 0;
+         let mut i = 0;
+ 
+@@ -468,6 +510,9 @@ impl Bar {
+     }
+ 
+     fn start_window(&mut self, category_opt: Option<&String>) -> Option<String> {
++        let origin = self.icons_origin();
++        let start_width = self.start.as_ref().map_or(0, |icon| icon.width());
++        let start_x = menu_origin(self.width, origin, start_width, chooser_width());
+         let packages = match category_opt {
+             Some(category) => self.category_packages.get_mut(category)?,
+             None => &mut self.start_packages,
+@@ -475,7 +520,7 @@ impl Bar {
+ 
+         let start_h = packages.len() as u32 * icon_small_size() as u32;
+         let mut start_window = Window::new_flags(
+-            0,
++            start_x,
+             self.height as i32 - icon_size() - start_h as i32,
+             chooser_width(),
+             start_h,
+@@ -734,9 +779,10 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+ 
+                     if redraw {
+                         let mut now_selected = -1;
++                        let icons_origin = bar.icons_origin();
+ 
+                         if let Some(start) = bar.start.as_ref() {
+-                            let mut x = 0;
++                            let mut x = icons_origin;
+                             let y = 0;
+                             let mut i = 0;
+ 
+diff --git a/launcher/src/theme.rs b/launcher/src/theme.rs
+index eceaf12..05b79a7 100644
+--- a/launcher/src/theme.rs
++++ b/launcher/src/theme.rs
+@@ -1,6 +1,6 @@
+ use orbclient::Color;
+ 
+-pub const BAR_COLOR: Color = Color::rgba(0x1B, 0x1B, 0x1B, 224);
+-pub const BAR_HIGHLIGHT_COLOR: Color = Color::rgba(0x36, 0x36, 0x36, 224);
++pub const BAR_COLOR: Color = Color::rgba(0x0B, 0x31, 0x38, 232);
++pub const BAR_HIGHLIGHT_COLOR: Color = Color::rgba(0x22, 0x79, 0x7B, 224);
+ pub const TEXT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);
+ pub const TEXT_HIGHLIGHT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);

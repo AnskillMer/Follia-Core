@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build Follia applications against libraries from a Follia disk image.
+set -euo pipefail
+if [[ $# != 2 ]]; then printf 'Usage: %s follia.img output-directory\n' "$0" >&2; exit 2; fi
+source_image=$1
+output=$2
+root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+for tool in cargo rustup clang ld.bfd redoxfs fusermount3 mountpoint grep; do
+    if ! command -v "$tool" >/dev/null; then printf 'Missing tool: %s\n' "$tool" >&2; exit 1; fi
+done
+if [[ -e "$output" || -L "$output" ]]; then printf 'Output already exists: %s\n' "$output" >&2; exit 1; fi
+output_dir=$(cd -- "$(dirname -- "$output")" && pwd)
+tmp_dir=$(mktemp -d "$output_dir/.follia-app-build.XXXXXXXX")
+mount_dir="$tmp_dir/mount"
+cleanup() {
+    if mountpoint -q "$mount_dir" && ! fusermount3 -u "$mount_dir"; then
+        printf 'Could not unmount %s; temporary files preserved.\n' "$mount_dir" >&2
+        return 1
+    fi
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+mkdir "$mount_dir"
+cp --reflink=auto -- "$source_image" "$tmp_dir/disk.img"
+redoxfs "$tmp_dir/disk.img" "$mount_dir"
+for _ in {1..50}; do if mountpoint -q "$mount_dir"; then break; fi; sleep 0.1; done
+if ! mountpoint -q "$mount_dir"; then printf 'RedoxFS did not mount the image.\n' >&2; exit 1; fi
+if [[ ! -f "$mount_dir/usr/lib/os-release" ]] || ! grep -q '^ID=follia$' "$mount_dir/usr/lib/os-release"; then printf 'Input is not a Follia image.\n' >&2; exit 1; fi
+mkdir -p "$tmp_dir/sysroot/usr"
+cp -a "$mount_dir/usr/lib" "$mount_dir/usr/include" "$tmp_dir/sysroot/usr/"
+fusermount3 -u "$mount_dir"
+if [[ ! -e "$tmp_dir/sysroot/usr/lib/libgcc.so" ]]; then ln -s libgcc_s.so.1 "$tmp_dir/sysroot/usr/lib/libgcc.so"; fi
+cat > "$tmp_dir/redox-cc" <<'WRAPPER'
+#!/usr/bin/env bash
+exec clang --target=x86_64-unknown-redox -fuse-ld=bfd -nostdlib \
+    -L"$FOLLIA_SYSROOT/usr/lib" -Wl,--dynamic-linker,/lib/ld64.so.1 \
+    "$FOLLIA_SYSROOT/usr/lib/crt0.o" "$@"
+WRAPPER
+chmod +x "$tmp_dir/redox-cc"
+export RUSTUP_TOOLCHAIN=nightly-2026-05-24
+export FOLLIA_SYSROOT="$tmp_dir/sysroot"
+export CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER="$tmp_dir/redox-cc"
+export CARGO_TARGET_DIR="$tmp_dir/target"
+export RUSTFLAGS='-C target-feature=-crt-static'
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+cargo build --manifest-path "$root_dir/apps/follia-suite/Cargo.toml" --locked --release --target x86_64-unknown-redox
+mkdir "$tmp_dir/apps"
+cp "$tmp_dir/target/x86_64-unknown-redox/release/follia-files" "$tmp_dir/target/x86_64-unknown-redox/release/follia-edit" "$tmp_dir/apps/"
+chmod 755 "$tmp_dir/apps/"*
+mv -T -n -- "$tmp_dir/apps" "$output"
+if [[ -e "$tmp_dir/apps" ]]; then printf 'Output already exists: %s\n' "$output" >&2; exit 1; fi
+printf 'Created %s\n' "$output"

@@ -1,0 +1,8 @@
+[package]
+name = "follia-suite"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(target_os = "redox")'.dependencies]
+orbclient = "0.4.4"
+orbfont = "0.4"

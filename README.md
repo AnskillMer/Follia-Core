@@ -14,24 +14,84 @@
 
 <!-- coderabbit-ai-generated-section:v1:ae0c13e9f5da1c21f047d92299f8984cd3834a5bd6f37326cff30d72e36884db -->
 
-Он сохраняет программы и интерфейс Redox, записывает `follia` в `/etc/hostname` и меняет сведения о системе на Follia OS. Текст приглашения входа и оформление по-прежнему относятся к Redox.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:09f298c2c9bc76d37063320d81885f235f796c9a161d6c0ba479dd1e8a014248 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:424cec64903a706dfa0a1f8606fe305f2943e507c9b5c89d1f6a236111aa2bc0 -->
+
+Он сохраняет программы Redox, записывает `follia` в `/etc/hostname`, задаёт сведения о системе Follia OS и обновляет экран входа, фон рабочего стола, значок меню и приветственные сообщения. Для центра панели и зелёно-голубого цвета собирается собственная версия программы launcher. Текст приглашения консольного входа и загрузчик всё ещё содержат название Redox.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 --> В `/usr/lib/os-release` значение `ID` меняется с `redox-os` на `follia`, а `ID_LIKE` содержит `redox-os`; программы, которые проверяют только прежний `ID`, могут вести себя иначе.
 
-Нужны Linux, FUSE, `zstd`, Rust/Cargo, `libfuse3-dev` и QEMU с UEFI. Установите RedoxFS, затем передайте скрипту скачанный `redox_desktop_x86_64_2026-12-06_610_harddrive.img.zst` и путь для нового образа:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0863e5b143697140e26c053e13259f82e9ee85a70bfb3ab94a8b39a81f2d8fa2 -->
+
+Нужны Linux x86_64, Git, FUSE, `zstd`, Rustup/Cargo, Clang, GNU linker, `libfuse3-dev` и QEMU с UEFI. Подготовьте инструменты и скачанный `redox_desktop_x86_64_2026-12-06_610_harddrive.img.zst`:
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e174d7481111e3a2597aeee6ff7e51e48d7e1d701322b2af307495030cf6f76d -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```sh
+rustup toolchain install nightly-2026-05-24 --profile minimal
+rustup target add --toolchain nightly-2026-05-24 x86_64-unknown-redox
 cargo install --locked redoxfs --version 0.9.1
-./scripts/from-redox-image /путь/к/redox_desktop_x86_64_2026-12-06_610_harddrive.img.zst follia.img
+./scripts/build-launcher /путь/к/redox_desktop_x86_64_2026-12-06_610_harddrive.img.zst follia-launcher
+./scripts/from-redox-image /путь/к/redox_desktop_x86_64_2026-12-06_610_harddrive.img.zst follia.img ./follia-launcher
 qemu-system-x86_64 -machine q35 -cpu core2duo -smp 2 -m 2048 \
-  -bios /usr/share/ovmf/OVMF.fd -device qemu-xhci -net none \
+  -bios /usr/share/ovmf/OVMF.fd -device qemu-xhci -device usb-mouse -net none \
   -drive file=follia.img,format=raw,if=none,id=disk0,snapshot=on \
   -device nvme,drive=disk0,serial=FOLLIA_TEST
 ```
 
-Скрипт сверяет SHA-256 с предоставленной суммой и не изменяет исходный архив или существующий выходной файл. При загрузке выберите разрешение клавишей Enter. Параметр `snapshot=on` отменяет изменения гостевой системы после завершения QEMU. Для постоянных изменений сделайте резервную копию образа и уберите `snapshot=on`. Стандартная учётная запись `user` имеет пустой пароль, `root` — пароль `password`; используйте образ для разработки в изолированной среде и смените учётные данные перед подключением к сети.
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7e2a92bb76e64b530b5efeaeecbedfb4ec2ffede84503e8fd0ea48ba8ec69cc2 -->
+
+Скрипт сверяет SHA-256 с предоставленной суммой и не изменяет исходный архив или существующий выходной файл. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:468497ff3f82fe56093ae8adf865aca625b5bad5ee2861f4f187d249e7c9bec3 -->
+
+Ресурсы оформления находятся в `assets/brand`; оригинальные обои и значок предоставлены пользователем. Изображения можно пересоздать командой `python3 scripts/generate-brand-assets.py` с установленными Pillow и шрифтом DejaVu Sans; скрипт перезаписывает три производных изображения. Если не передать третий аргумент `from-redox-image`, сохранится исходная панель Redox. Изменения панели находятся в `patches/orbutils/follia.patch` и применяются к OrbUtils версии `380995d3e29453dbc6e8a30b39fccf085b07f6ee`; условия лицензий находятся рядом с патчем.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 --> При загрузке выберите разрешение клавишей Enter. Параметр `snapshot=on` отменяет изменения гостевой системы после завершения QEMU. Для постоянных изменений сделайте резервную копию образа и уберите `snapshot=on`. Стандартная учётная запись `user` имеет пустой пароль, `root` — пароль `password`; используйте образ для разработки в изолированной среде и смените учётные данные перед подключением к сети.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c1a89af26594965e55d0043b31edc30371c4390d86bc9e858fac204500875c8a -->
+
+## Приложения Follia
+
+В экспериментальном образе панель запускает Follia Files и Follia Edit. Files показывает папки, историю переходов и скрытые файлы; выбранный файл открывается в Edit. Edit создаёт, открывает и сохраняет текст UTF-8 до 1 МиБ, предупреждает о несохранённых изменениях и проверяет содержимое файла перед перезаписью. При выборе нового имени сохранение не перезаписывает существующий файл. Синхронные изменения другим приложением всё же могут произойти между проверкой и заменой файла: храните резервные копии важных документов.
+
+Это первые версии: операции копирования, удаления и переименования в Files пока отсутствуют; Edit ещё не поддерживает выбор текста и отмену действий. COSMIC Files и COSMIC Edit остаются в образе и доступны через `/usr/bin/cosmic-files` и `/usr/bin/cosmic-edit`; их прежние описания для панели сохранены в `/usr/share/follia/legacy-apps/`. Остальные приложения Redox сохранены.
+
+Для сборки нужен подготовленный Follia-образ, созданный `from-redox-image` с launcher, и инструменты из раздела выше. На Linux выполните:
+
+```sh
+./scripts/build-apps follia.img follia-apps
+./scripts/install-apps follia.img follia-with-apps.img follia-apps
+```
+
+Скрипты не изменяют исходный образ и отказываются перезаписывать готовый результат. `build-apps` получает библиотеки из копии образа и собирает приложения с Rust nightly от 24 мая 2026 года.
 
 ## Сборка из исходников
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 
 <!-- /coderabbit-ai-generated:v1 -->

@@ -1,0 +1,5 @@
+name=Follia Edit
+binary=/usr/bin/follia-edit
+icon=/usr/share/icons/apps/follia-edit.png
+author=Follia
+description=Edit UTF-8 text files
