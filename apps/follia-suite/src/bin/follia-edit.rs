@@ -1,6 +1,6 @@
 #[cfg(not(target_os = "redox"))]
 fn main() {
-    eprintln!("Follia Edit runs on Redox.");
+    eprintln!("Could Edit runs on Redox.");
 }
 
 #[cfg(target_os = "redox")]
@@ -78,7 +78,7 @@ fn main() {
         }
     };
     let mut window =
-        match Window::new_flags(-1, -1, 900, 620, "Follia Edit", &[WindowFlag::Resizable]) {
+        match Window::new_flags(-1, -1, 900, 620, "Could Edit", &[WindowFlag::Resizable]) {
             Some(w) => w,
             None => return,
         };
@@ -100,7 +100,7 @@ fn main() {
         }
         window.set(BG);
         window.rect(0, 0, w, 60, SURFACE);
-        ui::label(&mut window, &font, "Follia", 24, 13, 25.0, ACCENT, 100);
+        ui::label(&mut window, &font, "Could", 24, 13, 25.0, ACCENT, 100);
         ui::label(&mut window, &font, "Edit", 122, 16, 21.0, INK, 130);
         for (label, x, width) in [
             ("New", 20, 66),

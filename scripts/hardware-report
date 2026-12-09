@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Collect hardware identifiers from an existing Linux installation.
+set -euo pipefail
+shopt -s nullglob
+
+read_field() {
+    local value
+    if [[ -r $1 ]] && IFS= read -r value < "$1"; then
+        # Device-supplied names may contain terminal control characters.
+        printf '%s' "$value" | LC_ALL=C tr -d '[:cntrl:]'
+    else
+        printf '?'
+    fi
+}
+
+printf 'System: %s %s (%s)\n' \
+    "$(read_field /sys/class/dmi/id/sys_vendor)" \
+    "$(read_field /sys/class/dmi/id/product_name)" "$(uname -m)"
+printf '\nPCI controllers: address class vendor:device subsystem driver\n'
+for dev in /sys/bus/pci/devices/*; do
+    class=$(read_field "$dev/class")
+    case "$class" in
+        0x01*|0x02*|0x03*|0x04*|0x06*|0x07*|0x09*|0x0c*) ;;
+        *) continue ;;
+    esac
+    driver=$(readlink -- "$dev/driver" || true)
+    printf '%s %s %s:%s %s:%s %s\n' "${dev##*/}" "$class" \
+        "$(read_field "$dev/vendor")" "$(read_field "$dev/device")" \
+        "$(read_field "$dev/subsystem_vendor")" "$(read_field "$dev/subsystem_device")" \
+        "${driver##*/}"
+done
+
+printf '\nUSB devices: vendor:product negotiated-speed(Mbit/s) product\n'
+for dev in /sys/bus/usb/devices/*; do
+    [[ -r $dev/idVendor && -r $dev/idProduct ]] || continue
+    printf '%s:%s %s %s\n' "$(read_field "$dev/idVendor")" \
+        "$(read_field "$dev/idProduct")" "$(read_field "$dev/speed")" \
+        "$(read_field "$dev/product")"
+done
+
+printf '\nPS/2 input devices reported by Linux:\n'
+for dev in /sys/class/input/input*; do
+    [[ $(read_field "$dev/id/bustype") == 0011 ]] || continue
+    printf '%s\n' "$(read_field "$dev/name")"
+done

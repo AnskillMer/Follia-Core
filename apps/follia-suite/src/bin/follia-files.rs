@@ -1,6 +1,6 @@
 #[cfg(not(target_os = "redox"))]
 fn main() {
-    eprintln!("Follia Files runs on Redox.");
+    eprintln!("Could Files runs on Redox.");
 }
 
 #[cfg(target_os = "redox")]
@@ -28,7 +28,7 @@ fn main() {
     let mut browser = match Browser::new(&initial).or_else(|_| Browser::new(&home)) {
         Ok(value) => value,
         Err(err) => {
-            eprintln!("Follia Files: {err}");
+            eprintln!("Could Files: {err}");
             return;
         }
     };
@@ -40,7 +40,7 @@ fn main() {
         }
     };
     let mut window =
-        match Window::new_flags(-1, -1, 900, 620, "Follia Files", &[WindowFlag::Resizable]) {
+        match Window::new_flags(-1, -1, 900, 620, "Could Files", &[WindowFlag::Resizable]) {
             Some(w) => w,
             None => return,
         };
@@ -61,7 +61,7 @@ fn main() {
         }
         window.set(BG);
         window.rect(0, 0, w, 60, SURFACE);
-        ui::label(&mut window, &font, "Follia", 24, 13, 25.0, ACCENT, 100);
+        ui::label(&mut window, &font, "Could", 24, 13, 25.0, ACCENT, 100);
         ui::label(&mut window, &font, "Files", 122, 16, 21.0, INK, 160);
         for (label, x, width) in [
             ("Back", 20, 68),

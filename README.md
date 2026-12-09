@@ -1,8 +1,20 @@
 <!-- coderabbit-ai-generated:v1 -->
 
-# Follia OS
+<!-- coderabbit-ai-generated:v1 -->
 
-Начальная конфигурация дистрибутива на основе Redox OS для x86_64. Она наследует минимальную консольную систему Redox и задаёт имя хоста `follia` и сведения о системе Follia OS. Это экспериментальная основа, а не готовый выпуск.
+<!-- coderabbit-ai-generated-section:v1:886f235152cf39901972929e0ff44798ee7eed64bc89c9be55639fa56f991880 -->
+
+# Could OS
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6d4354a3a9d5de1e29bfca0910313d823eccc9b1a94d5962e11cb465583167ef -->
+
+Экспериментальная система Could OS на основе Redox для x86_64. Имя хоста `follia`, системный ID `follia`, пути и команды с прежним названием сохранены для совместимости.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -22,7 +34,13 @@
 
 <!-- coderabbit-ai-generated-section:v1:424cec64903a706dfa0a1f8606fe305f2943e507c9b5c89d1f6a236111aa2bc0 -->
 
-Он сохраняет программы Redox, записывает `follia` в `/etc/hostname`, задаёт сведения о системе Follia OS и обновляет экран входа, фон рабочего стола, значок меню и приветственные сообщения. Для центра панели и зелёно-голубого цвета собирается собственная версия программы launcher. Текст приглашения консольного входа и загрузчик всё ещё содержат название Redox.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ff9ad1f095669b1809ac9724c4d21c98b19807f1db52013aefc06fceb78e5da9 -->
+
+Он сохраняет программы Redox, записывает `follia` в `/etc/hostname`, задаёт сведения о системе Could OS и обновляет экран входа, фон рабочего стола, значок меню и приветственные сообщения.
+
+<!-- /coderabbit-ai-generated:v1 --> Для центра панели и зелёно-голубого цвета собирается собственная версия программы launcher. Текст приглашения консольного входа и загрузчик всё ещё содержат название Redox.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -74,13 +92,43 @@ qemu-system-x86_64 -machine q35 -cpu core2duo -smp 2 -m 2048 \
 
 <!-- coderabbit-ai-generated-section:v1:c1a89af26594965e55d0043b31edc30371c4390d86bc9e858fac204500875c8a -->
 
-## Приложения Follia
+<!-- coderabbit-ai-generated:v1 -->
 
-В экспериментальном образе панель запускает Follia Files и Follia Edit. Files показывает папки, историю переходов и скрытые файлы; выбранный файл открывается в Edit. Edit создаёт, открывает и сохраняет текст UTF-8 до 1 МиБ, предупреждает о несохранённых изменениях и проверяет содержимое файла перед перезаписью. При выборе нового имени сохранение не перезаписывает существующий файл. Синхронные изменения другим приложением всё же могут произойти между проверкой и заменой файла: храните резервные копии важных документов.
+<!-- coderabbit-ai-generated-section:v1:dc200a4f2c3575550265a386e51341ccd4e9c8c699b7d0d08d6f0425a7fb94fe -->
+
+## Live ISO Could OS
+
+`from-redox-image` также принимает проверенный `redox_desktop_x86_64_2026-12-06_610_livedisk.iso.zst` с SHA-256 `d1bcbe86dc839716699e423484a9f626398812d5cac17f2229d4c7fdc7178364`. Для панели сначала соберите `follia-launcher` по инструкции выше, используя соответствующий harddrive-образ. Затем выполните:
+
+```sh
+./scripts/from-redox-image redox_desktop_x86_64_2026-12-06_610_livedisk.iso.zst could-base.iso ./follia-launcher
+./scripts/build-apps could-base.iso could-apps
+./scripts/install-apps could-base.iso could-live.iso could-apps
+```
+
+Live ISO создан на базе Redox и предназначен для пробного запуска. Совместимость с конкретным компьютером и установка на реальный диск не проверены; целевой диск при установке может быть полностью очищен.
+
+## Приложения Could OS
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d19de64849019f769a71d88142d9ea49943116b1b1cffa59c81c696da69ea553 -->
+
+В экспериментальном образе панель запускает Could Files и Could Edit.
+
+<!-- /coderabbit-ai-generated:v1 --> Files показывает папки, историю переходов и скрытые файлы; выбранный файл открывается в Edit. Edit создаёт, открывает и сохраняет текст UTF-8 до 1 МиБ, предупреждает о несохранённых изменениях и проверяет содержимое файла перед перезаписью. При выборе нового имени сохранение не перезаписывает существующий файл. Синхронные изменения другим приложением всё же могут произойти между проверкой и заменой файла: храните резервные копии важных документов.
 
 Это первые версии: операции копирования, удаления и переименования в Files пока отсутствуют; Edit ещё не поддерживает выбор текста и отмену действий. COSMIC Files и COSMIC Edit остаются в образе и доступны через `/usr/bin/cosmic-files` и `/usr/bin/cosmic-edit`; их прежние описания для панели сохранены в `/usr/share/follia/legacy-apps/`. Остальные приложения Redox сохранены.
 
-Для сборки нужен подготовленный Follia-образ, созданный `from-redox-image` с launcher, и инструменты из раздела выше. На Linux выполните:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46ec876da572bc566c2759b46b47fc9fc729eeec02717fcda97b89a1f3c59607 -->
+
+Для сборки нужен подготовленный образ Could OS, созданный `from-redox-image` с launcher, и инструменты из раздела выше.
+
+<!-- /coderabbit-ai-generated:v1 --> На Linux выполните:
 
 ```sh
 ./scripts/build-apps follia.img follia-apps
@@ -109,7 +157,27 @@ qemu-system-x86_64 -machine q35 -cpu core2duo -smp 2 -m 2048 \
 
 Конфигурация унаследована от Redox: для `root` задан пароль `password`, у пользователя `user` пароль пустой. Используйте образ только для разработки в изолированной среде и смените учётные данные перед подключением к сети.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7da378ae32036b2d714e90da5d1b9c7e2d874a9a81883f1b906d16e08dddc001 -->
+
+## Драйверы и оборудование
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c4a9453be3dee6db27de80144c190408b93bd526f7f601c23fa0a820cf35fa45 -->
+
+[Что проверено и как подобрать драйверы](docs/hardware.md): профили ввода PS/2 и USB в QEMU, состояние интерфейсов и сбор сведений о контроллерах из Linux.
+
+## Лицензии и источники
+
+[Происхождение и лицензии компонентов](docs/licensing.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Источники
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - [Система сборки Redox](https://gitlab.redox-os.org/redox-os/redox)
 - [Конфигурация образа Redox](https://doc.redox-os.org/book/configuration-settings.html#filesystem-configuration)

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 2 )) || [[ $1 != ps2 && $1 != usb ]]; then
+    printf 'Usage: %s {ps2|usb} path/to/could-live.iso\n' "$0" >&2
+    exit 2
+fi
+mode=$1
+if [[ ! -f $2 || ! -r $2 ]]; then
+    printf 'Expected a readable ISO file: %s\n' "$2" >&2
+    exit 1
+fi
+image=$(realpath -- "$2")
+if ! command -v qemu-system-x86_64 >/dev/null; then
+    printf 'Install qemu-system-x86 and its graphical display package.\n' >&2
+    exit 1
+fi
+firmware=${COULD_OVMF:-/usr/share/ovmf/OVMF.fd}
+if [[ ! -f $firmware || ! -r $firmware ]]; then
+    printf 'Install OVMF or set COULD_OVMF to the firmware file: %s\n' "$firmware" >&2
+    exit 1
+fi
+
+machine=q35,i8042=on
+input=()
+if [[ $mode == usb ]]; then
+    machine=q35,i8042=off
+    input=(-device "usb-kbd,bus=xhci.0" -device "usb-mouse,bus=xhci.0")
+fi
+# Attach the ISO as USB storage in both profiles. A snapshot protects the source.
+exec qemu-system-x86_64 -device qemu-xhci,id=xhci -machine "$machine" "${input[@]}" \
+    -cpu core2duo -smp 2 -m 3072 -bios "$firmware" -vga std -nic none \
+    -serial mon:stdio \
+    -drive "file=${image//,/,,},format=raw,if=none,id=live,snapshot=on" \
+    -device usb-storage,bus=xhci.0,drive=live,bootindex=1

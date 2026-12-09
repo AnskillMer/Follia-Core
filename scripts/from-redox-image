@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Create a Follia development disk from the verified Redox desktop image.
+# Create a Could OS development image from a verified Redox desktop image.
 set -euo pipefail
 
-expected_sha=39658220fe69c10b2c87a25b39d0b50b60f1a3e7598a482ac14173f3234f2cbe
+harddrive_sha=39658220fe69c10b2c87a25b39d0b50b60f1a3e7598a482ac14173f3234f2cbe
+live_sha=d1bcbe86dc839716699e423484a9f626398812d5cac17f2229d4c7fdc7178364
 if [[ $# != 2 && $# != 3 ]]; then
-    printf 'Usage: %s redox-desktop.img.zst output.img [launcher]\n' "$0" >&2
+    printf 'Usage: %s redox-desktop.{img,iso}.zst output.{img,iso} [launcher]\n' "$0" >&2
     exit 2
 fi
 source_image=$1
@@ -24,7 +25,7 @@ if [[ -n "$launcher" && ( ! -f "$launcher" || ! -x "$launcher" ) ]]; then
 fi
 for asset in login.png background.jpg start-here.png; do
     if [[ ! -f "$asset_dir/$asset" ]]; then
-        printf 'Missing Follia asset: %s\n' "$asset_dir/$asset" >&2
+        printf 'Missing Could OS asset: %s\n' "$asset_dir/$asset" >&2
         exit 1
     fi
 done
@@ -33,7 +34,7 @@ if [[ -e "$output_image" || -L "$output_image" ]]; then
     exit 1
 fi
 actual_sha=$(sha256sum -- "$source_image")
-if [[ ${actual_sha%% *} != "$expected_sha" ]]; then
+if [[ ${actual_sha%% *} != "$harddrive_sha" && ${actual_sha%% *} != "$live_sha" ]]; then
     printf 'The input does not match the expected Redox desktop image.\n' >&2
     exit 1
 fi
@@ -67,7 +68,7 @@ if [[ ! -f "$mount_dir/etc/hostname" || -L "$mount_dir/etc/hostname" || ! -f "$m
 fi
 printf 'follia\n' > "$mount_dir/etc/hostname"
 awk '!/^(PRETTY_NAME|NAME|ID|ID_LIKE)=/' "$mount_dir/usr/lib/os-release" > "$tmp_dir/os-release"
-printf '%s\n' 'PRETTY_NAME="Follia OS (Redox-based development image)"' 'NAME="Follia OS"' 'ID=follia' 'ID_LIKE=redox-os' >> "$tmp_dir/os-release"
+printf '%s\n' 'PRETTY_NAME="Could OS (Redox-based development image)"' 'NAME="Could OS"' 'ID=follia' 'ID_LIKE=redox-os' >> "$tmp_dir/os-release"
 cat "$tmp_dir/os-release" > "$mount_dir/usr/lib/os-release"
 for target in etc/issue etc/motd usr/share/ui/login.png usr/share/ui/background.jpg usr/share/icons/places/start-here.png; do
     if [[ ! -f "$mount_dir/$target" || -L "$mount_dir/$target" ]]; then
@@ -80,7 +81,7 @@ if [[ -n "$launcher" && ( ! -f "$mount_dir/usr/bin/launcher" || -L "$mount_dir/u
     exit 1
 fi
 for target in etc/issue etc/motd; do
-    sed 's/Redox OS/Follia OS/g' "$mount_dir/$target" > "$tmp_dir/message"
+    sed 's/Redox OS/Could OS/g' "$mount_dir/$target" > "$tmp_dir/message"
     cat "$tmp_dir/message" > "$mount_dir/$target"
 done
 cat "$asset_dir/login.png" > "$mount_dir/usr/share/ui/login.png"

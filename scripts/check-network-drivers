@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Exercise PCI driver selection and network traffic on an isolated QEMU guest."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+ADAPTERS = (("e1000", "e1000d"), ("rtl8139", "rtl8139d"), ("virtio-net-pci", "virtio-netd"))
+
+
+def connect(path, process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("QEMU exited during startup")
+        conn = socket.socket(socket.AF_UNIX)
+        try:
+            conn.connect(str(path))
+            conn.settimeout(5)
+            return conn
+        except (FileNotFoundError, ConnectionRefusedError):
+            conn.close()
+            time.sleep(0.1)
+    raise RuntimeError("QEMU socket did not become available")
+
+
+def wait_for(log, marker, process, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log.exists() and marker in log.read_bytes():
+            return
+        if process.poll() is not None:
+            raise RuntimeError("QEMU exited before the expected guest output")
+        time.sleep(0.3)
+    raise RuntimeError(f"Guest output timed out waiting for {marker!r}")
+
+
+def terminal_queries(serial):
+    carry = b""
+    while True:
+        try:
+            chunk = serial.recv(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        if not chunk:
+            return
+        window = carry + chunk
+        if b"\x1b[6n" in window:
+            try:
+                serial.sendall(b"\x1b[24;80R")
+            except OSError:
+                return
+        carry = window[-3:]
+
+
+def send_line(serial, line):
+    for ch in line + b"\r":
+        serial.sendall(bytes([ch]))
+        time.sleep(0.13)
+
+
+def run_adapter(qemu, firmware, image, adapter, driver):
+    with tempfile.TemporaryDirectory(prefix="could-net-", dir="/tmp") as directory:
+        root = Path(directory)
+        # A fixed temporary path avoids QEMU's comma-delimited filename syntax.
+        (root / "image.iso").symlink_to(image)
+        serial_path, qmp_path, log_path = (root / n for n in ("serial", "qmp", "guest.log"))
+        command = [
+            qemu, "-machine", "q35", "-cpu", "max", "-smp", "2", "-m", "3072",
+            "-bios", str(firmware), "-display", "none", "-vga", "std",
+            "-chardev", f"socket,id=ser,path={serial_path},server=on,wait=off,logfile={log_path}",
+            "-serial", "chardev:ser", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+            "-monitor", "none", "-device", f"{adapter},netdev=ci",
+            "-netdev", "user,id=ci,restrict=on", "-device", "qemu-xhci,id=xhci",
+            "-drive", f"file={root / 'image.iso'},format=raw,if=none,id=live,snapshot=on",
+            "-device", "usb-storage,bus=xhci.0,drive=live,bootindex=1",
+        ]
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True)
+        monitor = serial = None
+        try:
+            monitor = connect(qmp_path, process)
+            qmp = monitor.makefile("rwb")
+            json.loads(qmp.readline())
+
+            def execute(action, arguments=None):
+                request = {"execute": action, "arguments": arguments or {}}
+                qmp.write(json.dumps(request).encode() + b"\n")
+                qmp.flush()
+                while True:
+                    response = json.loads(qmp.readline())
+                    if "error" in response:
+                        raise RuntimeError(str(response["error"]))
+                    if "return" in response:
+                        return
+
+            execute("qmp_capabilities")
+            wait_for(log_path, b"Arrow keys and enter select mode", process, 120)
+            execute("send-key", {"keys": [{"type": "qcode", "data": "ret"}]})
+            wait_for(log_path, b"redox login:", process, 120)
+            serial = connect(serial_path, process)
+            threading.Thread(target=terminal_queries, args=(serial,), daemon=True).start()
+            time.sleep(1)
+            send_line(serial, b"root")
+            wait_for(log_path, b"\x1b[1mpassword:", process, 20)
+            send_line(serial, b"password")
+            wait_for(log_path, b"Welcome to Could OS", process, 20)
+            wait_for(log_path, f'/usr/lib/drivers/{driver}'.encode(), process, 20)
+            time.sleep(6)
+            send_line(serial, b"  ping -c 2 10.0.2.2")
+            wait_for(log_path, b"2 packets transmitted, 2 packets received", process, 30)
+            print(f"PASS {adapter}: {driver}, 2/2 replies", flush=True)
+        finally:
+            if serial:
+                serial.close()
+            if monitor:
+                monitor.close()
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stderr.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path, help="uncompressed Could OS live ISO")
+    parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--firmware", type=Path,
+                        default=Path(os.environ.get("COULD_OVMF", "/usr/share/ovmf/OVMF.fd")))
+    args = parser.parse_args()
+    if not args.image.is_file() or not args.firmware.is_file():
+        parser.error("ISO and firmware must be readable files")
+    image = args.image.resolve()
+    failures = []
+    for adapter, driver in ADAPTERS:
+        print(f"Testing {adapter}...", flush=True)
+        try:
+            run_adapter(args.qemu, args.firmware, image, adapter, driver)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"FAIL {adapter}: {error}", file=sys.stderr, flush=True)
+            failures.append(adapter)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

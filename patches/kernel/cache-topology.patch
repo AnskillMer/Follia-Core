@@ -1,0 +1,27 @@
+diff --git a/src/arch/x86_64/cache_info.rs b/src/arch/x86_64/cache_info.rs
+index c8d050d..427e215 100644
+--- a/src/arch/x86_64/cache_info.rs
++++ b/src/arch/x86_64/cache_info.rs
+@@ -27,14 +27,14 @@ fn init_cache_info_for(percpu: &PercpuBlock) -> syscall::Result<()> {
+         }
+     }
+ 
+-    percpu
+-        .cache_info
+-        .l2_cacheid
+-        .call_once(|| l2_cacheid.unwrap());
+-    percpu
+-        .cache_info
+-        .l3_cacheid
+-        .call_once(|| l3_cacheid.unwrap());
++    // Cache topology is optional: some processors do not report every level.
++    // Return before initializing either ID when the topology is incomplete.
++    let (Some(l2_cacheid), Some(l3_cacheid)) = (l2_cacheid, l3_cacheid) else {
++        return Err(Error::new(EOPNOTSUPP));
++    };
++
++    percpu.cache_info.l2_cacheid.call_once(|| l2_cacheid);
++    percpu.cache_info.l3_cacheid.call_once(|| l3_cacheid);
+ 
+     Ok(())
+ }

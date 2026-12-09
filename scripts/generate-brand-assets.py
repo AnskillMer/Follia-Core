@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Follia image assets from the supplied wallpaper and icon."""
+"""Generate Could OS image assets from the supplied wallpaper and icon."""
 from math import exp
 from pathlib import Path
 
@@ -36,7 +36,7 @@ def login():
     image.alpha_composite(icon, ((WIDTH-icon.width)//2, 138))
     d = ImageDraw.Draw(image)
     font = ImageFont.truetype(FONT, 46)
-    label = "F O L L I A"
+    label = "C O U L D  O S"
     box = d.textbbox((0, 0), label, font=font)
     d.text(((WIDTH - (box[2] - box[0])) // 2, 314), label, font=font, fill=(242, 255, 253))
     return image

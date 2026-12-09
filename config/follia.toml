@@ -1,4 +1,4 @@
-# Follia's first image is based on the upstream minimal Redox configuration.
+# The initial Could OS image is based on the upstream minimal Redox configuration.
 # The build script installs this file next to minimal.toml in the Redox tree.
 include = ["minimal.toml"]
 
@@ -9,8 +9,8 @@ data = "follia"
 [[files]]
 path = "/usr/lib/os-release"
 data = """
-PRETTY_NAME="Follia OS (Redox-based development image)"
-NAME="Follia OS"
+PRETTY_NAME="Could OS (Redox-based development image)"
+NAME="Could OS"
 ID=follia
 ID_LIKE=redox-os
 """
@@ -19,7 +19,7 @@ ID_LIKE=redox-os
 path = "/etc/issue"
 postinstall = true
 data = """
-######### Follia OS ##########
+######### Could OS ###########
 # Login with the following:  #
 # `user`                     #
 # `root`:`password`          #
@@ -31,6 +31,6 @@ data = """
 path = "/etc/motd"
 postinstall = true
 data = """
-Welcome to Follia OS!
+Welcome to Could OS!
 
 """
