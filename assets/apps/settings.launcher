@@ -1,0 +1,5 @@
+name=Settings
+binary=/usr/bin/follia-settings
+icon=/usr/share/icons/apps/follia-settings.png
+author=Could OS
+description=Personalize Could OS applications

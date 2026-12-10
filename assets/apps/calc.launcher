@@ -1,0 +1,5 @@
+name=Calculator
+binary=/usr/bin/follia-calc
+icon=/usr/share/icons/apps/follia-calc.png
+author=Could OS
+description=Evaluate arithmetic expressions

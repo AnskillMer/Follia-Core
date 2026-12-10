@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Install the Follia applications in a copy of an existing Follia disk.
 set -euo pipefail
+upgrade=0
+if [[ ${1:-} == --upgrade ]]; then
+    upgrade=1
+    shift
+fi
 if [[ $# != 3 ]]; then
-    printf 'Usage: %s input.img output.img apps-directory\n' "$0" >&2
+    printf 'Usage: %s [--upgrade] input.img output.img apps-directory\n' "$0" >&2
     exit 2
 fi
 source_image=$1
@@ -12,11 +17,25 @@ root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 for tool in redoxfs fusermount3 mountpoint grep; do
     if ! command -v "$tool" >/dev/null; then printf 'Missing tool: %s\n' "$tool" >&2; exit 1; fi
 done
-for app in follia-files follia-edit; do
-    if [[ ! -f "$apps_dir/$app" || ! -x "$apps_dir/$app" ]]; then printf 'Missing executable: %s\n' "$apps_dir/$app" >&2; exit 1; fi
+apps=(terminal settings files edit calc open viewer)
+launchers=(10_cosmic-term 11_could-settings 20_cosmic-files 30_cosmic-edit 40_could-calc 50_could-open 60_viewer)
+for name in "${apps[@]}"; do
+    app="follia-$name"
+    if [[ ! -f "$apps_dir/$app" || ! -x "$apps_dir/$app" || -L "$apps_dir/$app" ]]; then printf 'Missing executable: %s\n' "$apps_dir/$app" >&2; exit 1; fi
 done
-for asset in files.launcher edit.launcher files.png edit.png; do
+setup="$apps_dir/could-setup"
+if [[ -e "$setup" || -L "$setup" ]]; then
+    if [[ ! -f "$setup" || ! -x "$setup" || -L "$setup" ]]; then
+        printf 'Invalid setup executable: %s\n' "$setup" >&2
+        exit 1
+    fi
+else
+    setup=
+fi
+for name in "${apps[@]}"; do
+    for asset in "$name.launcher" "$name.png"; do
     if [[ ! -f "$root_dir/assets/apps/$asset" ]]; then printf 'Missing asset: %s\n' "$asset" >&2; exit 1; fi
+    done
 done
 if [[ -e "$output_image" || -L "$output_image" ]]; then printf 'Output already exists: %s\n' "$output_image" >&2; exit 1; fi
 output_dir=$(dirname -- "$output_image")
@@ -38,20 +57,52 @@ if ! mountpoint -q "$mount_dir"; then printf 'RedoxFS did not mount the image.\n
 if [[ ! -f "$mount_dir/usr/lib/os-release" ]] || ! grep -q '^ID=follia$' "$mount_dir/usr/lib/os-release"; then
     printf 'Input is not a Follia image.\n' >&2; exit 1
 fi
-for target in usr/share/ui/apps/20_cosmic-files usr/share/ui/apps/30_cosmic-edit; do
-    if [[ ! -f "$mount_dir/$target" || -L "$mount_dir/$target" ]]; then printf 'Missing expected launcher: %s\n' "$target" >&2; exit 1; fi
+for i in "${!apps[@]}"; do
+    app="follia-${apps[i]}"
+    target="$mount_dir/usr/share/ui/apps/${launchers[i]}"
+    if [[ -e "$mount_dir/usr/bin/$app" || -L "$mount_dir/usr/bin/$app" ]]; then
+        if (( upgrade )) && [[ -f "$mount_dir/usr/bin/$app" && ! -L "$mount_dir/usr/bin/$app" &&
+            -f "$target" && ! -L "$target" ]] && grep -Fxq -- "binary=/usr/bin/$app" "$target"; then
+            continue
+        fi
+        printf 'Application already exists: %s\n' "$app" >&2
+        exit 1
+    fi
+    case "${apps[i]}" in
+        terminal|files|edit|viewer)
+            if [[ ! -f "$target" || -L "$target" ]]; then printf 'Missing expected launcher: %s\n' "${launchers[i]}" >&2; exit 1; fi
+            ;;
+        *)
+            if [[ -e "$target" || -L "$target" ]]; then printf 'Launcher already exists: %s\n' "${launchers[i]}" >&2; exit 1; fi
+            ;;
+    esac
 done
-for app in follia-files follia-edit; do
-    if [[ -e "$mount_dir/usr/bin/$app" || -L "$mount_dir/usr/bin/$app" ]]; then printf 'Application already exists: %s\n' "$app" >&2; exit 1; fi
-done
+if [[ -n "$setup" ]]; then
+    if [[ -e "$mount_dir/usr/bin/could-setup" || -L "$mount_dir/usr/bin/could-setup" ]]; then
+        printf 'Application already exists: could-setup\n' >&2
+        exit 1
+    fi
+    install -m 755 -- "$setup" "$mount_dir/usr/bin/"
+fi
 mkdir -p "$mount_dir/usr/share/follia/legacy-apps"
-install -m 644 "$mount_dir/usr/share/ui/apps/20_cosmic-files" "$mount_dir/usr/share/follia/legacy-apps/20_cosmic-files"
-install -m 644 "$mount_dir/usr/share/ui/apps/30_cosmic-edit" "$mount_dir/usr/share/follia/legacy-apps/30_cosmic-edit"
-install -m 755 "$apps_dir/follia-files" "$apps_dir/follia-edit" "$mount_dir/usr/bin/"
-install -m 644 "$root_dir/assets/apps/files.png" "$mount_dir/usr/share/icons/apps/follia-files.png"
-install -m 644 "$root_dir/assets/apps/edit.png" "$mount_dir/usr/share/icons/apps/follia-edit.png"
-cat "$root_dir/assets/apps/files.launcher" > "$mount_dir/usr/share/ui/apps/20_cosmic-files"
-cat "$root_dir/assets/apps/edit.launcher" > "$mount_dir/usr/share/ui/apps/30_cosmic-edit"
+for i in "${!apps[@]}"; do
+    name="${apps[i]}"
+    target="$mount_dir/usr/share/ui/apps/${launchers[i]}"
+    if [[ -f "$target" ]] && ! grep -Fxq -- "binary=/usr/bin/follia-$name" "$target"; then
+        backup="$mount_dir/usr/share/follia/legacy-apps/${launchers[i]}"
+        if [[ ! -e "$backup" && ! -L "$backup" ]]; then
+            install -m 644 -- "$target" "$backup"
+        fi
+    fi
+    install -m 755 -- "$apps_dir/follia-$name" "$mount_dir/usr/bin/"
+    install -m 644 -- "$root_dir/assets/apps/$name.png" "$mount_dir/usr/share/icons/apps/follia-$name.png"
+    install -m 644 -- "$root_dir/assets/apps/$name.launcher" "$target"
+done
+mkdir -p "$mount_dir/usr/share/follia/licenses"
+install -m 644 -- "$root_dir/patches/orbterm/LICENSE-MIT" "$mount_dir/usr/share/follia/licenses/orbterm-MIT.txt"
+for notice in orbclient-MIT orbfont-MIT ransid-MIT image-MIT image-Apache-2.0; do
+    install -m 644 -- "$root_dir/licenses/$notice.txt" "$mount_dir/usr/share/follia/licenses/"
+done
 fusermount3 -u "$mount_dir"
 ln -T -- "$tmp_dir/disk.img" "$output_image"
 printf 'Created %s\n' "$output_image"

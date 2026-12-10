@@ -1,0 +1,5 @@
+name=Media Viewer
+binary=/usr/bin/follia-viewer
+icon=/usr/share/icons/apps/follia-viewer.png
+author=Could OS
+description=View PNG and JPEG images

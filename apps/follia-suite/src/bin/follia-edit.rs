@@ -6,12 +6,12 @@ fn main() {
 #[cfg(target_os = "redox")]
 fn main() {
     use follia_suite::{
-        ui::{self, ACCENT, BG, INK, MUTED, SELECTED, SURFACE},
+        ui::{self, INK, MUTED, SELECTED, SURFACE},
         Document,
     };
     use orbclient::{
-        EventOption, Renderer, Window, WindowFlag, K_BKSP, K_DEL, K_DOWN, K_ENTER, K_ESC, K_LEFT,
-        K_LEFT_CTRL, K_N, K_O, K_RIGHT, K_RIGHT_CTRL, K_S, K_UP,
+        EventOption, Renderer, Window, WindowFlag, K_BKSP, K_DEL, K_DOWN, K_ENTER, K_ESC, K_F,
+        K_LEFT, K_LEFT_CTRL, K_N, K_O, K_RIGHT, K_RIGHT_CTRL, K_S, K_UP, K_Y, K_Z,
     };
     use orbfont::Font;
     use std::{env, path::PathBuf};
@@ -25,6 +25,7 @@ fn main() {
     enum Modal {
         Open(String),
         SaveAs(String),
+        Find(String),
         Confirm(Action),
     }
     fn perform(action: Action, doc: &mut Document, modal: &mut Option<Modal>, home: &str) -> bool {
@@ -77,16 +78,17 @@ fn main() {
             return;
         }
     };
-    let mut window =
-        match Window::new_flags(-1, -1, 900, 620, "Could Edit", &[WindowFlag::Resizable]) {
-            Some(w) => w,
-            None => return,
-        };
+    let mut window = match Window::new_flags(-1, -1, 900, 620, "Edit", &[WindowFlag::Resizable]) {
+        Some(w) => w,
+        None => return,
+    };
     let mut modal: Option<Modal> = None;
     let mut scroll = 0usize;
     let mut control = false;
     let mut mouse = (0, 0);
     let mut held = false;
+    let mut last_query = String::new();
+    let accent = ui::current_accent();
     loop {
         let w = window.width();
         let h = window.height();
@@ -98,15 +100,20 @@ fn main() {
         if line >= scroll + visible {
             scroll = line + 1 - visible;
         }
-        window.set(BG);
-        window.rect(0, 0, w, 60, SURFACE);
-        ui::label(&mut window, &font, "Could", 24, 13, 25.0, ACCENT, 100);
-        ui::label(&mut window, &font, "Edit", 122, 16, 21.0, INK, 130);
+        ui::glass_header(
+            &mut window,
+            &font,
+            "E",
+            "Edit",
+            "TEXT EDITOR   /   COULD OS",
+            accent,
+        );
         for (label, x, width) in [
             ("New", 20, 66),
             ("Open", 92, 70),
             ("Save", 168, 70),
             ("Save as", 244, 88),
+            ("Find", 338, 66),
         ] {
             ui::button(&mut window, &font, label, x, 72, width, label == "Save");
         }
@@ -120,11 +127,11 @@ fn main() {
             &mut window,
             &font,
             &title,
-            350,
+            418,
             80,
             14.0,
             MUTED,
-            w.saturating_sub(370),
+            w.saturating_sub(438),
         );
         if w.saturating_sub(40) >= 20 && h.saturating_sub(154) >= 20 {
             window.rounded_rect(20, 116, w - 40, h - 154, 9, true, SURFACE);
@@ -160,7 +167,7 @@ fn main() {
                     .replace('\t', "    ");
                 let cursor_x = 78 + font.render(&prefix, 16.0).width() as i32;
                 if cursor_x < w as i32 - 28 {
-                    window.rect(cursor_x, y, 2, 19, ACCENT);
+                    window.rect(cursor_x, y, 2, 19, accent);
                 }
             }
         }
@@ -181,6 +188,7 @@ fn main() {
             let (label, value) = match prompt {
                 Modal::Open(path) => ("Open UTF-8 text file", path.as_str()),
                 Modal::SaveAs(path) => ("Save as a new file", path.as_str()),
+                Modal::Find(query) => ("Find text  •  Enter finds next", query.as_str()),
                 Modal::Confirm(_) => (
                     "Discard unsaved changes?",
                     "Your edits have not been saved.",
@@ -266,6 +274,9 @@ fn main() {
                             if ui::hit(x, y, 244, 72, 88, 32) {
                                 save_as = true;
                             }
+                            if ui::hit(x, y, 338, 72, 66, 32) {
+                                modal = Some(Modal::Find(last_query.clone()));
+                            }
                             if x >= 78 && y >= 127 && y < 127 + visible as i32 * 24 {
                                 let target = scroll + ((y - 127) / 24) as usize;
                                 let mut start = 0;
@@ -282,7 +293,10 @@ fn main() {
                     held = e.left;
                 }
                 EventOption::TextInput(e) if !control => {
-                    if let Some(Modal::Open(ref mut p) | Modal::SaveAs(ref mut p)) = modal {
+                    if let Some(
+                        Modal::Open(ref mut p) | Modal::SaveAs(ref mut p) | Modal::Find(ref mut p),
+                    ) = modal
+                    {
                         if !e.character.is_control() {
                             p.push(e.character);
                         }
@@ -303,8 +317,11 @@ fn main() {
                             K_ESC => cancel = true,
                             K_ENTER => accept = true,
                             K_BKSP => {
-                                if let Some(Modal::Open(ref mut p) | Modal::SaveAs(ref mut p)) =
-                                    modal
+                                if let Some(
+                                    Modal::Open(ref mut p)
+                                    | Modal::SaveAs(ref mut p)
+                                    | Modal::Find(ref mut p),
+                                ) = modal
                                 {
                                     p.pop();
                                 }
@@ -316,6 +333,17 @@ fn main() {
                             K_S => save = true,
                             K_O => request = Some(Action::Open),
                             K_N => request = Some(Action::New),
+                            K_F => modal = Some(Modal::Find(last_query.clone())),
+                            K_Z => {
+                                if doc.undo() {
+                                    status = "Undone".into();
+                                }
+                            }
+                            K_Y => {
+                                if doc.redo() {
+                                    status = "Redone".into();
+                                }
+                            }
                             _ => (),
                         }
                     } else {
@@ -354,6 +382,14 @@ fn main() {
                         modal = Some(Modal::Open(path));
                     }
                 },
+                Some(Modal::Find(query)) => {
+                    status = if doc.find_next(&query) {
+                        "Match found".into()
+                    } else {
+                        "No matches".into()
+                    };
+                    last_query = query;
+                }
                 Some(Modal::SaveAs(path)) => match doc.save(&PathBuf::from(&path)) {
                     Ok(()) => status = format!("Saved {path}"),
                     Err(err) => {

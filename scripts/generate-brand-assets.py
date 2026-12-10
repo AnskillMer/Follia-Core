@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Generate Could OS image assets from the supplied wallpaper and icon."""
-from math import exp
+from math import exp, sin
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageOps
+from PIL.PngImagePlugin import PngInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets" / "brand"
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 WIDTH, HEIGHT = 1600, 1200
 
 
@@ -20,25 +20,46 @@ def logo():
 
 
 def login():
+    """Draw Morning Tide, the original Could OS sign-in landscape."""
     image = Image.new("RGB", (WIDTH, HEIGHT))
     pixels = image.load()
     for y in range(HEIGHT):
+        v = y / HEIGHT
         for x in range(WIDTH):
-            cyan = exp(-(((x - 1190) / 650) ** 2 + ((y - 250) / 590) ** 2))
-            green = exp(-(((x - 220) / 550) ** 2 + ((y - 1050) / 550) ** 2))
-            pixels[x, y] = (int(8 + 2 * cyan + 5 * green), int(28 + 42 * cyan + 54 * green), int(43 + 66 * cyan + 28 * green))
-    overlay = Image.new("RGBA", image.size)
-    draw = ImageDraw.Draw(overlay)
-    for radius, alpha in [(440, 25), (610, 18), (800, 14)]:
-        draw.ellipse((1210-radius, 260-radius, 1210+radius, 260+radius), outline=(152, 241, 230, alpha), width=2)
-    image = Image.alpha_composite(image.convert("RGBA"), overlay)
-    icon = ImageOps.contain(logo(), (155, 155), Image.Resampling.LANCZOS)
-    image.alpha_composite(icon, ((WIDTH-icon.width)//2, 138))
-    d = ImageDraw.Draw(image)
-    font = ImageFont.truetype(FONT, 46)
-    label = "C O U L D  O S"
-    box = d.textbbox((0, 0), label, font=font)
-    d.text(((WIDTH - (box[2] - box[0])) // 2, 314), label, font=font, fill=(242, 255, 253))
+            u = x / WIDTH
+            glow = exp(-(((u - .77) / .32) ** 2 + ((v - .39) / .31) ** 2))
+            base = (135 + 72 * v, 168 + 30 * v, 170 + 21 * v)
+            pixels[x, y] = tuple(round(c + (t - c) * glow) for c, t in zip(base, (251, 223, 185)))
+
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((1175, 383, 1289, 497), fill=(255, 237, 200))
+    layers = [
+        # y, amplitude, phase, top and bottom colors
+        (.59, .062, 2.4, (137, 170, 159), (110, 146, 141)),
+        (.66, .075, -.5, (97, 148, 141), (74, 128, 126)),
+        (.76, .095, 2.0, (59, 118, 118), (43, 96, 104)),
+        (.88, .105, 3.0, (39, 92, 101), (25, 69, 82)),
+    ]
+    for horizon, amplitude, phase, top, bottom in layers:
+        edge = []
+        for x in range(WIDTH):
+            u = x / WIDTH
+            wave = sin(u * 5.2 + phase) + .20 * sin(u * 10.5 + phase)
+            edge.append(round(HEIGHT * (horizon + amplitude * wave)))
+        mask = Image.new("1", image.size)
+        ImageDraw.Draw(mask).polygon([*enumerate(edge), (WIDTH, HEIGHT), (0, HEIGHT)], fill=1)
+        layer = Image.new("RGB", (1, HEIGHT))
+        layer.putdata([
+            tuple(round(a + (b - a) * max(0, min(1, (y / HEIGHT - horizon + .12) / .4)))
+                  for a, b in zip(top, bottom))
+            for y in range(HEIGHT)
+        ])
+        image.paste(layer.resize(image.size), mask=mask)
+
+    # Quiet curved waterlines in the foreground, drawn from the final ridge.
+    draw = ImageDraw.Draw(image)
+    for offset in (20, 37, 61):
+        draw.line([(x, edge[x] + offset) for x in range(WIDTH)], fill=(55, 107, 111), width=1)
     return image
 
 
@@ -62,10 +83,18 @@ def start_icon():
 
 
 def main():
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--login-only", action="store_true", help="Refresh only the sign-in background")
+    args = parser.parse_args()
     ASSETS.mkdir(parents=True, exist_ok=True)
-    login().save(ASSETS / "login.png", optimize=True)
-    wallpaper().save(ASSETS / "background.jpg", quality=95, subsampling=0, optimize=True)
-    start_icon().save(ASSETS / "start-here.png", optimize=True)
+    metadata = PngInfo()
+    metadata.add_text("Software", "CodeRabbit Agent (Could OS asset generator)")
+    login().save(ASSETS / "login.png", optimize=True, pnginfo=metadata)
+    if not args.login_only:
+        wallpaper().save(ASSETS / "background.jpg", quality=95, subsampling=0, optimize=True)
+        start_icon().save(ASSETS / "start-here.png", optimize=True)
 
 
 if __name__ == "__main__":

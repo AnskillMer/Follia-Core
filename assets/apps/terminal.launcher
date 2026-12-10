@@ -1,0 +1,5 @@
+name=Terminal
+binary=/usr/bin/follia-terminal
+icon=/usr/share/icons/apps/follia-terminal.png
+author=Could OS
+description=Run a shell in a native terminal

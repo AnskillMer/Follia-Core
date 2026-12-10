@@ -1,0 +1,106 @@
+diff --git a/src/config.rs b/src/config.rs
+index a39b48c..058f49e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -20,7 +20,7 @@ impl Default for Config {
+ }
+ impl Config {
+     pub fn load() -> Result<Self, Error> {
+-        let xdg = BaseDirectories::with_prefix("orbterm")?;
++        let xdg = BaseDirectories::with_prefix("could-os/terminal")?;
+         if let Some(path) = xdg.find_config_file("config") {
+             Config::read(&path)
+         } else {
+diff --git a/src/console.rs b/src/console.rs
+index 91720a0..cad025e 100644
+--- a/src/console.rs
++++ b/src/console.rs
+@@ -37,6 +37,12 @@ pub struct Console {
+     pub last_selection: Option<(usize, usize)>,
+ }
+
++// Keep ANSI palette cells intact except for the default black used by OrbTerm.
++fn terminal_pixel(alpha: u8, color: ransid::Color) -> u32 {
++    let rgb = color.as_rgb() & 0xFFFFFF;
++    (u32::from(alpha) << 24) | if rgb == 0 { 0x162b34 } else { rgb }
++}
++
+ impl Console {
+     pub fn new(
+         config: &Config,
+@@ -45,10 +51,10 @@ impl Console {
+         block_width: usize,
+         block_height: usize,
+     ) -> Console {
+-        let alpha = 224;
++        let alpha = 242;
+         let cvt = |color: ransid::Color| -> Color {
+             Color {
+-                data: ((alpha as u32) << 24) | (color.as_rgb() & 0xFFFFFF),
++                data: terminal_pixel(alpha, color),
+             }
+         };
+
+@@ -422,7 +428,7 @@ impl Console {
+         let alpha = self.alpha;
+         let cvt = |color: ransid::Color| -> Color {
+             Color {
+-                data: ((alpha as u32) << 24) | (color.as_rgb() & 0xFFFFFF),
++                data: terminal_pixel(alpha, color),
+             }
+         };
+
+@@ -689,7 +695,7 @@ impl Console {
+         let alpha = self.alpha;
+         let cvt = |color: ransid::Color| -> Color {
+             Color {
+-                data: ((alpha as u32) << 24) | (color.as_rgb() & 0xFFFFFF),
++                data: terminal_pixel(alpha, color),
+             }
+         };
+
+diff --git a/src/main.rs b/src/main.rs
+index a47a931..c6b6539 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,7 +2,6 @@
+ extern crate serde_derive;
+
+ use std::io::Write;
+-use std::os::unix::io::{AsRawFd, FromRawFd};
+ use std::os::unix::process::CommandExt;
+ use std::process::{Command, Stdio};
+ use std::{cmp, env, io};
+@@ -36,7 +35,7 @@ fn main() {
+     let mut args = env::args().skip(1);
+     let shell = args
+         .next()
+-        .unwrap_or(env::var("SHELL").unwrap_or("sh".to_string()));
++        .unwrap_or_else(|| env::var("SHELL").unwrap_or_else(|_| "/usr/bin/ion".to_owned()));
+
+     let (display_width, display_height) =
+         orbclient::get_display_size().expect("terminal: failed to get display size");
+@@ -57,9 +56,9 @@ fn main() {
+     }
+     unsafe {
+         command
+-            .stdin(Stdio::from_raw_fd(slave_stdin.as_raw_fd()))
+-            .stdout(Stdio::from_raw_fd(slave_stdout.as_raw_fd()))
+-            .stderr(Stdio::from_raw_fd(slave_stderr.as_raw_fd()))
++            .stdin(Stdio::from(slave_stdin))
++            .stdout(Stdio::from(slave_stdout))
++            .stderr(Stdio::from(slave_stderr))
+             // Not setting COLUMNS and LINES fixes many applications that use it
+             // to quickly get the current terminal size instead of TIOCSWINSZ
+             .env_remove("COLUMNS")
+@@ -74,10 +73,6 @@ fn main() {
+
+     match command.spawn() {
+         Ok(mut process) => {
+-            drop(slave_stderr);
+-            drop(slave_stdout);
+-            drop(slave_stdin);
+-
+             let mut console = Console::new(
+                 &config,
+                 columns * block_width as u32,

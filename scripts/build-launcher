@@ -2,8 +2,12 @@
 # Build the Follia panel using the libraries from the verified Redox image.
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-    printf 'Usage: %s redox-desktop.img.zst output-launcher\n' "$0" >&2
+bundle=0
+if [[ $# == 3 && $1 == --with-login ]]; then
+    bundle=1
+    shift
+elif [[ $# != 2 || $1 == --with-login ]]; then
+    printf 'Usage: %s redox-desktop.img.zst output-launcher\n       %s --with-login redox-desktop.img.zst output-directory\n' "$0" "$0" >&2
     exit 2
 fi
 source_image=$1
@@ -76,9 +80,24 @@ git -C "$tmp_dir/orbutils" apply "$root_dir/patches/orbutils/follia.patch"
     export CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER="$tmp_dir/redox-cc"
     export RUSTFLAGS='-C target-feature=-crt-static'
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-    cargo build --locked --release -p launcher --target x86_64-unknown-redox
+    if (( bundle )); then
+        cargo build --locked --release --target x86_64-unknown-redox \
+            -p launcher -p orbutils --bin launcher --bin orblogin
+    else
+        cargo build --locked --release -p launcher --target x86_64-unknown-redox
+    fi
 )
-cp "$tmp_dir/orbutils/target/x86_64-unknown-redox/release/launcher" "$tmp_dir/launcher"
-chmod 755 "$tmp_dir/launcher"
-ln -T -- "$tmp_dir/launcher" "$output"
+release_dir="$tmp_dir/orbutils/target/x86_64-unknown-redox/release"
+if (( bundle )); then
+    mkdir "$tmp_dir/session"
+    install -m 755 -- "$release_dir/launcher" "$release_dir/orblogin" "$tmp_dir/session/"
+    mv -T -n -- "$tmp_dir/session" "$output"
+    if [[ -d "$tmp_dir/session" ]]; then
+        printf 'Output already exists: %s\n' "$output" >&2
+        exit 1
+    fi
+else
+    install -m 755 -- "$release_dir/launcher" "$tmp_dir/launcher"
+    ln -T -- "$tmp_dir/launcher" "$output"
+fi
 printf 'Created %s\n' "$output"

@@ -1,35 +1,438 @@
-diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 954ed2f..b75f4b4 100644
---- a/launcher/src/main.rs
-+++ b/launcher/src/main.rs
-@@ -48,6 +48,40 @@ fn icon_small_size() -> i32 {
-     32 * SCALE.load(Ordering::Relaxed) as i32
- }
- 
-+fn icon_row_origin(screen_width: u32, row_width: u32, clock_space: u32) -> i32 {
-+    if row_width > screen_width.saturating_sub(clock_space.saturating_mul(2)) {
-+        0
-+    } else {
-+        (screen_width.saturating_sub(row_width) / 2) as i32
+diff --git a/could-keymap.rs b/could-keymap.rs
+new file mode 100644
+index 0000000..ed58c83
+--- /dev/null
++++ b/could-keymap.rs
+@@ -0,0 +1,40 @@
++// The login process and launcher share a private, per-session protocol.
++pub(crate) const LAYOUT_ENV: &str = "COULD_KEYMAP";
++pub(crate) const CHANNEL_ENV: &str = "COULD_KEYMAP_CHANNEL";
++pub(crate) const REJECTED: u8 = u8::MAX;
++
++pub(crate) const KEYMAPS: [(&str, &str, &str); 6] = [
++    ("us", "EN", "English (US)"),
++    ("gb", "GB", "English (UK)"),
++    ("azerty", "FR", "French (AZERTY)"),
++    ("bepo", "BÉ", "French (BÉPO)"),
++    ("it", "IT", "Italian"),
++    ("dvorak", "DV", "English (Dvorak)"),
++];
++
++pub(crate) fn decode(value: u8) -> Option<&'static str> {
++    KEYMAPS.get(value as usize).map(|entry| entry.0)
++}
++
++pub(crate) fn encode(id: &str) -> Option<u8> {
++    KEYMAPS
++        .iter()
++        .position(|entry| entry.0 == id)
++        .map(|idx| idx as u8)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_known_layouts_can_be_requested() {
++        for (id, _, _) in KEYMAPS {
++            assert_eq!(decode(encode(id).unwrap()), Some(id));
++        }
++        assert_eq!(encode("ru"), None);
++        for value in KEYMAPS.len() as u8..=u8::MAX {
++            assert_eq!(decode(value), None);
++        }
++    }
++}
+diff --git a/launcher/src/language.rs b/launcher/src/language.rs
+new file mode 100644
+index 0000000..47c1728
+--- /dev/null
++++ b/launcher/src/language.rs
+@@ -0,0 +1,333 @@
++use std::collections::BTreeMap;
++use std::fs::{self, OpenOptions};
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++
++const LIMIT: u64 = 32 * 1024;
++const BASE: &str = "https://github.com/AnskillMer/Follia-Core/releases/download/language-packs-v1/";
++
++pub const PACKS: [(&str, &str, &str); 2] = [
++    (
++        "ru",
++        "Русский",
++        "459672246359701196d62383671f8a2295e14a75d201312eff39e58d57a11424",
++    ),
++    (
++        "fr",
++        "Français",
++        "127f85b4a203733263e03802ed053907a2dd5dd100d668c246774823678358cb",
++    ),
++];
++
++#[derive(Clone, Default)]
++pub struct Language {
++    pub code: String,
++    entries: BTreeMap<String, String>,
++}
++
++impl Language {
++    pub fn en() -> Self {
++        Self {
++            code: "en".to_owned(),
++            entries: BTreeMap::new(),
++        }
++    }
++
++    pub fn text<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
++        self.entries.get(key).map_or(fallback, String::as_str)
++    }
++
++    pub fn load() -> Self {
++        let Some(root) = home_root() else {
++            return Self::en();
++        };
++        let Ok(code) = read_bounded(&root.join("selected"), 16) else {
++            return Self::en();
++        };
++        let Ok(code) = std::str::from_utf8(&code) else {
++            return Self::en();
++        };
++        load_cached(&root, code.trim()).unwrap_or_else(|_| Self::en())
 +    }
 +}
 +
++fn home_root() -> Option<PathBuf> {
++    let home = std::env::var_os("HOME")?;
++    let home = PathBuf::from(home);
++    if !home.is_absolute() {
++        return None;
++    }
++    Some(home.join(".config/could-os/languages"))
++}
++
++fn pack(code: &str) -> Option<(&'static str, &'static str, &'static str)> {
++    PACKS.iter().copied().find(|item| item.0 == code)
++}
++
++fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, ()> {
++    let mut data = Vec::new();
++    let file = fs::File::open(path).map_err(|_| ())?;
++    file.take(limit + 1)
++        .read_to_end(&mut data)
++        .map_err(|_| ())?;
++    if data.len() as u64 > limit {
++        return Err(());
++    }
++    Ok(data)
++}
++
++fn digest(bytes: &[u8]) -> Result<String, ()> {
++    let mut child = Command::new("/usr/bin/sha256sum")
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()
++        .map_err(|_| ())?;
++    child
++        .stdin
++        .take()
++        .ok_or(())?
++        .write_all(bytes)
++        .map_err(|_| ())?;
++    let out = child.wait_with_output().map_err(|_| ())?;
++    if !out.status.success() {
++        return Err(());
++    }
++    let output = std::str::from_utf8(&out.stdout).map_err(|_| ())?;
++    Ok(output.split_whitespace().next().ok_or(())?.to_owned())
++}
++
++fn parse(code: &str, bytes: &[u8]) -> Result<Language, ()> {
++    if bytes.len() as u64 > LIMIT {
++        return Err(());
++    }
++    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
++    let mut lines = text.lines();
++    if lines.next() != Some(format!("could-ui-v1:{code}").as_str()) {
++        return Err(());
++    }
++    let mut entries = BTreeMap::new();
++    for line in lines {
++        if line.starts_with('#') {
++            continue;
++        }
++        let (key, value) = line.split_once('=').ok_or(())?;
++        if key.is_empty()
++            || key.len() > 80
++            || value.is_empty()
++            || value.len() > 512
++            || !key
++                .bytes()
++                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
++            || value.chars().any(char::is_control)
++            || entries.insert(key.to_owned(), value.to_owned()).is_some()
++        {
++            return Err(());
++        }
++    }
++    if entries.is_empty() {
++        return Err(());
++    }
++    Ok(Language {
++        code: code.to_owned(),
++        entries,
++    })
++}
++
++fn validate(code: &str, bytes: &[u8]) -> Result<Language, ()> {
++    let (_, _, expected) = pack(code).ok_or(())?;
++    if digest(bytes)? != expected {
++        return Err(());
++    }
++    parse(code, bytes)
++}
++
++fn filename(code: &str) -> String {
++    format!("could-ui-v1-{code}.lang")
++}
++
++fn load_cached(root: &Path, code: &str) -> Result<Language, ()> {
++    if code == "en" {
++        return Ok(Language::en());
++    }
++    pack(code).ok_or(())?;
++    let data = read_bounded(&root.join(filename(code)), LIMIT)?;
++    validate(code, &data)
++}
++
++pub fn cached(code: &str) -> bool {
++    code == "en" || home_root().is_some_and(|root| load_cached(&root, code).is_ok())
++}
++
++fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ()> {
++    let parent = path.parent().ok_or(())?;
++    fs::create_dir_all(parent).map_err(|_| ())?;
++    let mut candidate = None;
++    for n in 0..32 {
++        let temp = parent.join(format!(".could-lang-{}-{n}.tmp", std::process::id()));
++        match OpenOptions::new().write(true).create_new(true).open(&temp) {
++            Ok(file) => {
++                candidate = Some((temp, file));
++                break;
++            }
++            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
++            Err(_) => return Err(()),
++        }
++    }
++    let (temp, mut file) = candidate.ok_or(())?;
++    let result = file
++        .write_all(bytes)
++        .and_then(|_| file.sync_all())
++        .and_then(|_| fs::rename(&temp, path));
++    if result.is_err() {
++        let _ = fs::remove_file(temp);
++    }
++    result.map_err(|_| ())
++}
++
++#[derive(Debug)]
++pub enum Failure {
++    Network,
++    Invalid,
++    Storage,
++}
++
++fn download(code: &str) -> Result<Vec<u8>, Failure> {
++    let url = format!("{BASE}{}", filename(code));
++    let mut child = Command::new("/usr/bin/curl")
++        .args([
++            "--disable",
++            "--silent",
++            "--fail",
++            "--location",
++            "--proto",
++            "=https",
++            "--proto-redir",
++            "=https",
++            "--max-redirs",
++            "5",
++            "--connect-timeout",
++            "10",
++            "--max-time",
++            "25",
++            "--max-filesize",
++            "32768",
++            &url,
++        ])
++        .stdin(Stdio::null())
++        .stderr(Stdio::null())
++        .stdout(Stdio::piped())
++        .spawn()
++        .map_err(|_| Failure::Network)?;
++    let mut bytes = Vec::new();
++    let result = child
++        .stdout
++        .take()
++        .ok_or(Failure::Network)?
++        .take(LIMIT + 1)
++        .read_to_end(&mut bytes);
++    if result.is_err() || bytes.len() as u64 > LIMIT {
++        let _ = child.kill();
++        let _ = child.wait();
++        return Err(Failure::Invalid);
++    }
++    if !child.wait().map_err(|_| Failure::Network)?.success() {
++        return Err(Failure::Network);
++    }
++    Ok(bytes)
++}
++
++fn select_at(
++    root: &Path,
++    code: &str,
++    fetch: impl FnOnce(&str) -> Result<Vec<u8>, Failure>,
++) -> Result<Language, Failure> {
++    if code == "en" {
++        atomic_write(&root.join("selected"), b"en\n").map_err(|_| Failure::Storage)?;
++        return Ok(Language::en());
++    }
++    pack(code).ok_or(Failure::Invalid)?;
++    let language = match load_cached(root, code) {
++        Ok(language) => language,
++        Err(_) => {
++            let bytes = fetch(code)?;
++            let lang = validate(code, &bytes).map_err(|_| Failure::Invalid)?;
++            atomic_write(&root.join(filename(code)), &bytes).map_err(|_| Failure::Storage)?;
++            lang
++        }
++    };
++    atomic_write(&root.join("selected"), code.as_bytes()).map_err(|_| Failure::Storage)?;
++    Ok(language)
++}
++
++pub fn select(code: &'static str) -> Result<Language, Failure> {
++    select_at(&home_root().ok_or(Failure::Storage)?, code, download)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn parser_rejects_malformed_or_wrong_version() {
++        assert!(parse(
++            "fr",
++            b"could-ui-v1:fr
++start.apps=Applis
++"
++        )
++        .is_ok());
++        assert!(parse(
++            "fr",
++            b"could-ui-v1:ru
++start.apps=x
++"
++        )
++        .is_err());
++        assert!(parse(
++            "fr",
++            b"could-ui-v1:fr
++x=ok
++x=bad
++"
++        )
++        .is_err());
++        assert!(parse(
++            "fr",
++            b"could-ui-v1:fr
++x=bad\tvalue
++"
++        )
++        .is_err());
++        assert!(parse("fr", &vec![b'a'; LIMIT as usize + 1]).is_err());
++        assert!(pack("../../etc/shadow").is_none());
++    }
++    #[test]
++    fn install_verified_pack_then_restart_offline() {
++        let root = std::env::temp_dir().join(format!("could-lang-test-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&root);
++        let data = fs::read(std::env::var("COULD_LANGUAGE_FIXTURE").unwrap()).unwrap();
++        let lang = select_at(&root, "fr", |_| Ok(data.clone())).unwrap();
++        assert_eq!(lang.text("start.apps", "Applications"), "Applications");
++        assert_eq!(lang.text("tray.system", "System"), "Système");
++        assert_eq!(fs::read_to_string(root.join("selected")).unwrap(), "fr");
++        assert_eq!(load_cached(&root, "fr").unwrap().code, "fr");
++        assert!(select_at(&root, "ru", |_| Err(Failure::Network)).is_err());
++        assert_eq!(fs::read_to_string(root.join("selected")).unwrap(), "fr");
++        assert!(select_at(&root, "ru", |_| Ok(b"tampered".to_vec())).is_err());
++        assert_eq!(fs::read_to_string(root.join("selected")).unwrap(), "fr");
++        assert_eq!(
++            select_at(&root, "fr", |_| Err(Failure::Network))
++                .unwrap()
++                .code,
++            "fr"
++        );
++        assert_eq!(
++            select_at(&root, "en", |_| panic!("English does not download"))
++                .unwrap()
++                .code,
++            "en"
++        );
++        fs::remove_dir_all(root).unwrap();
++    }
++}
+diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index 954ed2f..8f2d340 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -11,7 +11,6 @@ use libredox::data::TimeSpec;
+ use libredox::flag;
+ use log::{debug, error, info};
+ use redox_log::{OutputBuilder, RedoxLogger};
+-use std::collections::BTreeMap;
+ use std::fs::File;
+ use std::io::{ErrorKind, Read, Write};
+ use std::os::unix::io::AsRawFd;
+@@ -21,14 +20,19 @@ use std::sync::atomic::{AtomicIsize, Ordering};
+ use std::{env, io, mem};
+
+ use orbclient::image::Image;
+-use orbclient::{Color, EventOption, Renderer, Window, WindowFlag, K_ESC};
++use orbclient::{Color, EventOption, Renderer, Window, WindowFlag};
+ use orbfont::Font;
+
+-use package::{IconSource, Package};
++use package::Package;
+ use theme::{BAR_COLOR, BAR_HIGHLIGHT_COLOR, TEXT_COLOR, TEXT_HIGHLIGHT_COLOR};
+
++#[path = "../../could-keymap.rs"]
++mod could_keymap;
++mod language;
+ mod package;
++mod start;
+ mod theme;
++mod tray;
+
+ static SCALE: AtomicIsize = AtomicIsize::new(1);
+
+@@ -48,6 +52,28 @@ fn icon_small_size() -> i32 {
+     32 * SCALE.load(Ordering::Relaxed) as i32
+ }
+
++const TRAY_SELECTED: i32 = -3;
++
 +fn menu_origin(screen_width: u32, start_x: i32, start_width: u32, menu_width: u32) -> i32 {
-+    let centered = start_x.saturating_add((start_width / 2) as i32)
++    let centered = start_x
++        .saturating_add((start_width / 2) as i32)
 +        .saturating_sub((menu_width / 2) as i32);
 +    centered.clamp(0, screen_width.saturating_sub(menu_width) as i32)
 +}
 +
 +#[cfg(test)]
 +mod layout_tests {
-+    use super::{icon_row_origin, menu_origin};
-+
-+    #[test]
-+    fn centers_icons_when_there_is_room_for_the_clock() {
-+        assert_eq!(icon_row_origin(1280, 240, 120), 520);
-+        assert_eq!(icon_row_origin(320, 240, 120), 0);
-+        assert_eq!(icon_row_origin(100, 240, 120), 0);
-+    }
++    use super::menu_origin;
 +
 +    #[test]
 +    fn positions_menu_near_start_and_within_screen() {
@@ -42,72 +445,4293 @@ index 954ed2f..b75f4b4 100644
 +
  #[cfg(target_os = "redox")]
  static UI_PATH: &'static str = "/usr/share/ui";
- 
-@@ -272,6 +306,14 @@ struct Bar {
+
+@@ -261,86 +287,48 @@ struct Bar {
+     packages: Vec<Package>,
+     start: Option<Image>,
+     start_packages: Vec<Package>,
+-    category_packages: BTreeMap<String, Vec<Package>>,
+     font: Font,
+     width: u32,
+     height: u32,
+     window: Window,
+     selected: i32,
+     selected_window: Window,
+-    time: String,
++    tray: tray::Tray,
++    tray_hover: Option<tray::Page>,
  }
- 
+
  impl Bar {
-+    fn icons_origin(&mut self) -> i32 {
+-    fn new(width: u32, height: u32) -> Bar {
+-        let all_packages = get_packages();
+-
+-        // Handle packages with categories
+-        let mut root_packages = Vec::new();
+-        let mut category_packages = BTreeMap::<String, Vec<Package>>::new();
+-        for package in all_packages {
+-            if package.categories.is_empty() {
+-                // Packages without a category go on the bar
+-                root_packages.push(package);
+-            } else {
+-                // Packages with a category are collected
+-                //TODO: since this clones the package, use an Arc to prevent icon reloads?
+-                for category in package.categories.iter() {
+-                    match category_packages.get_mut(category) {
+-                        Some(packages) => {
+-                            packages.push(package.clone());
+-                        }
+-                        None => {
+-                            category_packages.insert(category.clone(), vec![package.clone()]);
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-
+-        // Sort root packages by ID
+-        root_packages.sort_by(|a, b| a.id.cmp(&b.id));
++    fn layout(&mut self) -> tray::Layout {
 +        let width = self.packages.iter_mut().fold(
 +            self.start.as_ref().map_or(0, |icon| icon.width()),
 +            |width, package| width.saturating_add(package.icon.image().width()),
 +        );
-+        icon_row_origin(self.width, width, (font_size() as u32).saturating_mul(8))
++        tray::Layout::new(
++            self.width,
++            width,
++            SCALE.load(Ordering::Relaxed) as u32,
++            self.tray.has_battery(),
++        )
 +    }
-+
-     fn new(width: u32, height: u32) -> Bar {
-         let all_packages = get_packages();
- 
-@@ -389,7 +431,7 @@ impl Bar {
+
+-        let mut start_packages = Vec::new();
+-
+-        for (category, packages) in category_packages.iter_mut() {
+-            start_packages.push({
+-                let mut package = Package::new();
+-                package.name = category.to_string();
+-                let icon = "/usr/share/icons/mimetypes/inode-directory.png";
+-                package.icon.source = IconSource::Path(icon.into());
+-                package.icon_small.source = IconSource::Path(icon.into());
+-                package.exec = format!("category={}", category);
+-                package
+-            });
+-
+-            packages.push({
+-                let mut package = Package::new();
+-                package.name = "Go back".to_string();
+-                let icon = "/usr/share/icons/mimetypes/inode-directory.png";
+-                package.icon.source = IconSource::Path(icon.into());
+-                package.icon_small.source = IconSource::Path(icon.into());
+-                package.exec = "exit".to_string();
+-                package
+-            });
+-        }
++    fn new(width: u32, height: u32, keymap_channel: Option<tray::KeymapChannel>) -> Bar {
++        let mut start_packages = get_packages();
++        start_packages
++            .retain(|package| !package.name.trim().is_empty() && !package.exec.trim().is_empty());
++        let mut root_packages: Vec<_> = start_packages
++            .iter()
++            .filter(|package| package.categories.is_empty())
++            .cloned()
++            .collect();
+
+-        start_packages.push({
+-            let mut package = Package::new();
+-            package.name = "Logout".to_string();
+-            let icon = "/usr/share/icons/actions/system-log-out.png";
+-            package.icon.source = IconSource::Path(icon.into());
+-            package.icon_small.source = IconSource::Path(icon.into());
+-            package.exec = "exit".to_string();
+-            package
+-        });
++        root_packages.sort_by(|a, b| a.id.cmp(&b.id));
++        start_packages.sort_by_cached_key(|package| package.name.to_lowercase());
+
+         Bar {
+             children: Vec::new(),
+             packages: root_packages,
+             start: load_icon("/usr/share/icons/places/start-here.png"),
+             start_packages,
+-            category_packages,
+             font: Font::find(Some("Sans"), None, None).unwrap(),
+             width,
+             height,
+@@ -371,62 +359,73 @@ impl Bar {
+                 ],
+             )
+             .expect("launcher: failed to open selected window"),
+-            time: String::new(),
++            tray: tray::Tray::new(keymap_channel),
++            tray_hover: None,
+         }
+     }
+
+-    fn update_time(&mut self) {
+-        let time = libredox::call::clock_gettime(flag::CLOCK_REALTIME)
+-            .expect("launcher: failed to read time");
+-
+-        let ts = time.tv_sec;
+-        let s = ts % 86400;
+-        let h = s / 3600;
+-        let m = s / 60 % 60;
+-        self.time = format!("{:>02}:{:>02}", h, m)
+-    }
+-
      fn draw(&mut self) {
          self.window.set(BAR_COLOR);
- 
+
 -        let mut x = 0;
-+        let mut x = self.icons_origin();
-         let mut y = 0;
+-        let mut y = 0;
++        let layout = self.layout();
++        let mut x = layout.apps_x as i32;
++        let y = 0;
          let mut i = 0;
- 
-@@ -468,6 +510,9 @@ impl Bar {
+
+         if let Some(start) = self.start.as_ref() {
+-            if i == self.selected {
+-                self.window.rect(
+-                    x as i32,
+-                    y as i32,
+-                    start.width() as u32,
+-                    start.height() as u32,
+-                    BAR_HIGHLIGHT_COLOR,
+-                );
+-            }
++            if layout.fits_app(x as u32, start.width()) {
++                if i == self.selected {
++                    self.window.rounded_rect(
++                        x as i32,
++                        y as i32,
++                        start.width() as u32,
++                        start.height() as u32,
++                        8,
++                        true,
++                        BAR_HIGHLIGHT_COLOR,
++                    );
++                }
+
+-            self.window
+-                .image(x, y, start.width(), start.height(), start.data());
++                self.window
++                    .image(x, y, start.width(), start.height(), start.data());
++            }
+
+             x += start.width() as i32;
+             i += 1;
+         }
+
+         for package in self.packages.iter_mut() {
++            let image = package.icon.image();
++            if !layout.fits_app(x as u32, image.width()) {
++                if image.width() == 0 {
++                    i += 1;
++                    continue;
++                }
++                break;
++            }
+             if i == self.selected {
+-                let image = package.icon.image();
+-                self.window.rect(
++                self.window.rounded_rect(
+                     x as i32,
+                     y as i32,
+                     image.width() as u32,
+                     image.height() as u32,
++                    8,
++                    true,
+                     BAR_HIGHLIGHT_COLOR,
+                 );
+
+                 self.selected_window.set(Color::rgba(0, 0, 0, 0));
+
+                 let text = self.font.render(&package.name, font_size() as f32);
+-                self.selected_window
+-                    .rect(x, 0, text.width() + 8, text.height() + 8, BAR_COLOR);
++                self.selected_window.rounded_rect(
++                    x,
++                    0,
++                    text.width() + 8,
++                    text.height() + 8,
++                    6,
++                    true,
++                    BAR_COLOR,
++                );
+                 text.draw(&mut self.selected_window, x + 4, 4, TEXT_HIGHLIGHT_COLOR);
+
+                 self.selected_window.sync();
+@@ -434,8 +433,6 @@ impl Bar {
+                 self.selected_window.set_pos(0, sw_y);
+             }
+
+-            let image = package.icon.image();
+-
+             self.window
+                 .image(x, y, image.width(), image.height(), image.data());
+
+@@ -445,10 +442,10 @@ impl Bar {
+                     count += 1;
+                 }
+             }
+-            if count > 0 {
++            if count > 0 && image.width() > 8 {
+                 self.window.rect(
+                     x as i32 + 4,
+-                    y as i32,
++                    y + image.height() as i32 - 3,
+                     image.width() - 8,
+                     2,
+                     TEXT_HIGHLIGHT_COLOR,
+@@ -459,93 +456,75 @@ impl Bar {
+             i += 1;
+         }
+
+-        let text = self.font.render(&self.time, (font_size() * 2) as f32);
+-        x = self.width as i32 - text.width() as i32 - 8;
+-        y = (icon_size() - text.height() as i32) / 2;
+-        text.draw(&mut self.window, x, y, TEXT_HIGHLIGHT_COLOR);
++        self.tray.draw(
++            &mut self.window,
++            &self.font,
++            &layout,
++            icon_size() as u32,
++            self.tray_hover,
++            self.children
++                .iter()
++                .filter(|(exec, _)| exec != "background")
++                .count(),
++        );
+
+         self.window.sync();
      }
- 
-     fn start_window(&mut self, category_opt: Option<&String>) -> Option<String> {
-+        let origin = self.icons_origin();
-+        let start_width = self.start.as_ref().map_or(0, |icon| icon.width());
-+        let start_x = menu_origin(self.width, origin, start_width, chooser_width());
-         let packages = match category_opt {
-             Some(category) => self.category_packages.get_mut(category)?,
-             None => &mut self.start_packages,
-@@ -475,7 +520,7 @@ impl Bar {
- 
-         let start_h = packages.len() as u32 * icon_small_size() as u32;
-         let mut start_window = Window::new_flags(
+
+-    fn start_window(&mut self, category_opt: Option<&String>) -> Option<String> {
+-        let packages = match category_opt {
+-            Some(category) => self.category_packages.get_mut(category)?,
+-            None => &mut self.start_packages,
+-        };
+-
+-        let start_h = packages.len() as u32 * icon_small_size() as u32;
+-        let mut start_window = Window::new_flags(
 -            0,
-+            start_x,
-             self.height as i32 - icon_size() - start_h as i32,
-             chooser_width(),
-             start_h,
-@@ -734,9 +779,10 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
- 
+-            self.height as i32 - icon_size() - start_h as i32,
+-            chooser_width(),
+-            start_h,
+-            "Start",
+-            &[WindowFlag::Borderless, WindowFlag::Transparent],
++    fn start_window(&mut self) -> Option<start::Choice> {
++        let scale = SCALE.load(Ordering::Relaxed) as u32;
++        let width = self.width.min(536 * scale);
++        let height = self.height.saturating_sub(icon_size() as u32);
++        let origin = self.layout().apps_x as i32;
++        let start_width = self.start.as_ref().map_or(0, |icon| icon.width());
++        let x = menu_origin(self.width, origin, start_width, width);
++        start::open(
++            x,
++            width,
++            height,
++            scale,
++            &self.font,
++            &mut self.start_packages,
++            &self.tray.language,
+         )
+-        .unwrap();
+-
+-        let mut selected = -1;
+-        let mut mouse_y = 0;
+-        let mut mouse_left = false;
+-        let mut last_mouse_left = false;
+-        draw_chooser(&mut start_window, &self.font, packages, selected);
+-        'start_choosing: loop {
+-            for event in start_window.events() {
+-                let redraw = match event.to_option() {
+-                    EventOption::Mouse(mouse_event) => {
+-                        mouse_y = mouse_event.y;
+-                        true
+-                    }
+-                    EventOption::Button(button_event) => {
+-                        mouse_left = button_event.left;
+-                        true
+-                    }
+-                    EventOption::Key(key_event) => match key_event.scancode {
+-                        K_ESC => break 'start_choosing,
+-                        _ => false,
+-                    },
+-                    EventOption::Focus(focus_event) => {
+-                        if !focus_event.focused {
+-                            break 'start_choosing;
+-                        } else {
+-                            false
+-                        }
+-                    }
+-                    EventOption::Quit(_) => break 'start_choosing,
+-                    _ => false,
+-                };
+-
+-                if redraw {
+-                    let mut now_selected = -1;
+-
+-                    let mut y = 0;
+-                    for (j, _package) in packages.iter().enumerate() {
+-                        if mouse_y >= y && mouse_y < y + icon_small_size() {
+-                            now_selected = j as i32;
+-                        }
+-                        y += icon_small_size();
+-                    }
+-
+-                    if now_selected != selected {
+-                        selected = now_selected;
+-                        draw_chooser(&mut start_window, &self.font, packages, selected);
+-                    }
+-
+-                    if mouse_left && !last_mouse_left {
+-                        let mut y = 0;
+-                        for package_i in 0..packages.len() {
+-                            if mouse_y >= y && mouse_y < y + icon_small_size() {
+-                                return Some(packages[package_i].exec.to_string());
+-                            }
+-                            y += icon_small_size();
+-                        }
+-                    }
++    }
+
+-                    last_mouse_left = mouse_left;
+-                }
++    fn running_apps(&self) -> Vec<String> {
++        let mut programs = std::collections::BTreeMap::new();
++        for (exec, _) in &self.children {
++            if exec == "background" {
++                continue;
+             }
++            let label = self
++                .start_packages
++                .iter()
++                .find(|package| package.exec == *exec)
++                .map_or_else(
++                    || exec.split_whitespace().next().unwrap_or("Application"),
++                    |package| &package.name,
++                );
++            *programs.entry(label).or_insert(0u32) += 1;
+         }
+-        None
++        programs
++            .into_iter()
++            .map(|(name, count)| {
++                if count == 1 {
++                    name.into()
++                } else {
++                    format!("{name} ({count})")
++                }
++            })
++            .collect()
++    }
++
++    fn redraw_tray(&mut self, popup: &mut tray::Popup) {
++        let running = self.running_apps();
++        self.tray.draw_popup(
++            popup,
++            &self.font,
++            &running,
++            SCALE.load(Ordering::Relaxed) as u32,
++        );
+     }
+
+     fn spawn(&mut self, exec: String) {
+@@ -556,15 +535,29 @@ impl Bar {
+                     //TODO: should redraw be done here?
+                     self.draw();
+                 }
+-                Err(err) => error!("failed to spawn {}: {}", exec, err),
++                Err(err) => {
++                    error!("failed to spawn {}: {}", exec, err);
++                    self.tray
++                        .notify("An application could not be started".into());
++                    self.draw();
++                }
+             },
+-            None => error!("failed to parse {}", exec),
++            None => {
++                error!("failed to parse {}", exec);
++                self.tray
++                    .notify("An application has an invalid launch command".into());
++                self.draw();
++            }
+         }
+     }
+ }
+
+-fn bar_main(width: u32, height: u32) -> io::Result<()> {
+-    let mut bar = Bar::new(width, height);
++fn bar_main(
++    width: u32,
++    height: u32,
++    keymap_channel: Option<tray::KeymapChannel>,
++) -> io::Result<()> {
++    let mut bar = Bar::new(width, height, keymap_channel);
+
+     match Command::new("background").spawn() {
+         Ok(child) => bar.children.push(("background".to_string(), child)),
+@@ -575,6 +568,7 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+         enum Event {
+             Time,
+             Window,
++            Tray,
+         }
+     }
+     let event_queue = EventQueue::<Event>::new().expect("launcher: failed to create event queue");
+@@ -601,11 +595,20 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+     let mut mouse_left = false;
+     let mut last_mouse_left = false;
+
++    let mut tray_popup: Option<tray::Popup> = None;
++    let close_tray = |popup: &mut Option<tray::Popup>| {
++        if let Some(popup) = popup.take() {
++            let _ = event_queue.unsubscribe(popup.window.as_raw_fd() as usize);
++        }
++    };
++
+     let all_events = [Event::Time, Event::Window].into_iter();
+
+-    'events: for event in all_events
+-        .chain(event_queue.map(|e| e.expect("launcher: failed to get next event").user_data))
+-    {
++    'events: for event in all_events.chain(
++        event_queue
++            .iter()
++            .map(|e| e.expect("launcher: failed to get next event").user_data),
++    ) {
+         match event {
+             Event::Time => {
+                 let mut time_buf = [0_u8; core::mem::size_of::<TimeSpec>()];
+@@ -651,8 +654,11 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                     }
+                 }
+
+-                bar.update_time();
++                bar.tray.update();
+                 bar.draw();
++                if let Some(popup) = tray_popup.as_mut() {
++                    bar.redraw_tray(popup);
++                }
+
+                 match libredox::data::timespec_from_mut_bytes(&mut time_buf) {
+                     time => {
+@@ -662,6 +668,37 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                 }
+                 time_file.write(&time_buf)?;
+             }
++            Event::Tray => {
++                if let Some(popup) = tray_popup.as_mut() {
++                    match popup.process_events() {
++                        Some(tray::Action::Close) => {
++                            close_tray(&mut tray_popup);
++                        }
++                        Some(tray::Action::ReleasePage) => {
++                            close_tray(&mut tray_popup);
++                            bar.spawn(format!("netsurf-fb {}", tray::RELEASES));
++                        }
++                        action => {
++                            match action {
++                                Some(tray::Action::Page(page)) => popup.select(page),
++                                Some(tray::Action::Check) => bar.tray.check_updates(),
++                                Some(tray::Action::LanguageMenu) => popup.show_languages(),
++                                Some(tray::Action::LanguageBack) => {
++                                    popup.select(tray::Page::System)
++                                }
++                                Some(tray::Action::Language(code)) => {
++                                    bar.tray.select_language(code)
++                                }
++                                Some(tray::Action::Keymap(id)) => bar.tray.change_keymap(id),
++                                Some(tray::Action::Clear) => bar.tray.clear(),
++                                _ => (),
++                            }
++                            bar.redraw_tray(popup);
++                            bar.draw();
++                        }
++                    }
++                }
++            }
+             Event::Window => {
+                 for event in bar.window.events() {
+                     //TODO: remove hack for super event
+@@ -708,6 +745,7 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+                             true
+                         }
+                         EventOption::Screen(screen_event) => {
++                            close_tray(&mut tray_popup);
+                             bar.width = screen_event.width;
+                             bar.height = screen_event.height;
+                             bar.window
+@@ -734,72 +772,93 @@ fn bar_main(width: u32, height: u32) -> io::Result<()> {
+
                      if redraw {
                          let mut now_selected = -1;
-+                        let icons_origin = bar.icons_origin();
- 
-                         if let Some(start) = bar.start.as_ref() {
+-
+-                        if let Some(start) = bar.start.as_ref() {
 -                            let mut x = 0;
-+                            let mut x = icons_origin;
-                             let y = 0;
-                             let mut i = 0;
- 
+-                            let y = 0;
+-                            let mut i = 0;
+-
+-                            {
+-                                if mouse_y >= y
+-                                    && mouse_x >= x
+-                                    && mouse_x < x + start.width() as i32
+-                                {
+-                                    now_selected = i;
++                        let layout = bar.layout();
++                        let tray_hover = if (0..icon_size()).contains(&mouse_y) {
++                            layout.page_at(mouse_x)
++                        } else {
++                            None
++                        };
++                        if (0..icon_size()).contains(&mouse_y) {
++                            if tray_hover.is_some() {
++                                now_selected = TRAY_SELECTED;
++                            } else {
++                                let mut x = layout.apps_x;
++                                let mut index = 0;
++                                if let Some(start) = bar.start.as_ref() {
++                                    if layout.fits_app(x, start.width())
++                                        && (x as i32..(x + start.width()) as i32).contains(&mouse_x)
++                                    {
++                                        now_selected = index;
++                                    }
++                                    x += start.width();
++                                    index += 1;
+                                 }
+-                                x += start.width() as i32;
+-                                i += 1;
+-                            }
+-
+-                            for package in bar.packages.iter_mut() {
+-                                let image = package.icon.image();
+-                                if mouse_y >= y
+-                                    && mouse_x >= x
+-                                    && mouse_x < x + image.width() as i32
+-                                {
+-                                    now_selected = i;
++                                if now_selected == -1 {
++                                    for package in &mut bar.packages {
++                                        let width = package.icon.image().width();
++                                        if layout.fits_app(x, width)
++                                            && (x as i32..(x + width) as i32).contains(&mouse_x)
++                                        {
++                                            now_selected = index;
++                                            break;
++                                        }
++                                        x += width;
++                                        index += 1;
++                                    }
+                                 }
+-                                x += image.width() as i32;
+-                                i += 1;
+                             }
+                         }
+
+-                        if now_selected != bar.selected {
++                        if now_selected != bar.selected || tray_hover != bar.tray_hover {
+                             bar.selected = now_selected;
++                            bar.tray_hover = tray_hover;
+                             let sw_y = bar.height as i32;
+                             bar.selected_window.set_pos(0, sw_y);
+                             bar.draw();
+                         }
+
+                         if mouse_left && !last_mouse_left {
+-                            let mut i = 0;
+-
+-                            if i == bar.selected {
+-                                let mut category_opt = None;
+-                                while let Some(exec) = bar.start_window(category_opt.as_ref()) {
+-                                    if exec.starts_with("category=") {
+-                                        let category = &exec[9..];
+-                                        category_opt = Some(category.to_string());
+-                                    } else if exec == "exit" {
+-                                        if category_opt.is_some() {
+-                                            category_opt = None;
+-                                        } else {
+-                                            break 'events;
++                            if let Some(page) = bar.tray_hover {
++                                let same_page =
++                                    tray_popup.as_ref().is_some_and(|popup| popup.page == page);
++                                close_tray(&mut tray_popup);
++                                if !same_page {
++                                    if let Some(mut popup) = tray::Popup::open(
++                                        page,
++                                        bar.width,
++                                        bar.height.saturating_sub(icon_size() as u32),
++                                        SCALE.load(Ordering::Relaxed) as u32,
++                                    ) {
++                                        match event_queue.subscribe(
++                                            popup.window.as_raw_fd() as usize,
++                                            Event::Tray,
++                                            event::EventFlags::READ,
++                                        ) {
++                                            Ok(()) => {
++                                                bar.redraw_tray(&mut popup);
++                                                tray_popup = Some(popup);
++                                            }
++                                            Err(err) => {
++                                                error!("failed to subscribe to system tray: {err}")
++                                            }
+                                         }
+-                                    } else {
+-                                        bar.spawn(exec);
+-                                        break;
+                                     }
+                                 }
+-                            }
+-                            i += 1;
+-
+-                            for package_i in 0..bar.packages.len() {
+-                                if i == bar.selected {
+-                                    let exec = bar.packages[package_i].exec.clone();
+-                                    bar.spawn(exec);
++                            } else if bar.selected >= 0 {
++                                close_tray(&mut tray_popup);
++                                if bar.selected == 0 && bar.start.is_some() {
++                                    match bar.start_window() {
++                                        Some(start::Choice::Launch(exec)) => bar.spawn(exec),
++                                        Some(start::Choice::Logout) => break 'events,
++                                        None => (),
++                                    }
++                                } else {
++                                    let index =
++                                        bar.selected as usize - usize::from(bar.start.is_some());
++                                    if let Some(package) = bar.packages.get(index) {
++                                        bar.spawn(package.exec.clone());
++                                    }
+                                 }
+-                                i += 1;
+                             }
+                         }
+
+@@ -938,6 +997,7 @@ fn start_logging() {
+ }
+
+ fn main() -> Result<(), String> {
++    let keymap_channel = tray::KeymapChannel::from_env();
+     start_logging();
+
+     let (width, height) = orbclient::get_display_size()?;
+@@ -946,7 +1006,7 @@ fn main() -> Result<(), String> {
+     if paths.len() > 1 {
+         chooser_main(paths);
+     } else {
+-        bar_main(width, height).map_err(|e| e.to_string())?;
++        bar_main(width, height, keymap_channel).map_err(|e| e.to_string())?;
+     }
+
+     Ok(())
+diff --git a/launcher/src/start.rs b/launcher/src/start.rs
+new file mode 100644
+index 0000000..7473f3c
+--- /dev/null
++++ b/launcher/src/start.rs
+@@ -0,0 +1,305 @@
++use orbclient::{
++    Color, EventOption, Renderer, Window, WindowFlag, K_BKSP, K_DOWN, K_ENTER, K_ESC, K_LEFT,
++    K_RIGHT, K_UP,
++};
++use orbfont::Font;
++
++use crate::package::Package;
++use crate::theme::{BAR_HIGHLIGHT_COLOR, TEXT_COLOR};
++
++const SURFACE: Color = Color::rgb(250, 253, 252);
++const FIELD: Color = Color::rgb(228, 242, 238);
++const MUTED: Color = Color::rgb(68, 99, 102);
++const ACCENT: Color = Color::rgb(12, 103, 99);
++
++pub enum Choice {
++    Launch(String),
++    Logout,
++}
++
++fn matching(packages: &[Package], query: &str) -> Vec<usize> {
++    let query = query.trim().to_lowercase();
++    packages
++        .iter()
++        .enumerate()
++        .filter(|(_, package)| {
++            query.is_empty()
++                || package.name.to_lowercase().contains(&query)
++                || package
++                    .categories
++                    .iter()
++                    .any(|tag| tag.to_lowercase().contains(&query))
++        })
++        .map(|(index, _)| index)
++        .collect()
++}
++
++pub fn open(
++    x: i32,
++    width: u32,
++    available: u32,
++    scale: u32,
++    font: &Font,
++    packages: &mut [Package],
++    language: &crate::language::Language,
++) -> Option<Choice> {
++    let unit = scale as i32;
++    let padding = 12 * unit;
++    let compact = available < 224 * scale;
++    let field_y = if compact { 6 } else { 37 } * unit;
++    let top = if compact { 47 } else { 104 } * unit;
++    let card_h = 64 * unit;
++    let footer = if compact { 36 } else { 40 } * unit;
++    let gap = if compact { 4 } else { 6 } * unit;
++    let columns = (width as i32 - 2 * padding) / (120 * unit);
++    let columns = columns.clamp(1, 4) as usize;
++    let desired_rows = packages.len().div_ceil(columns).clamp(1, 4) as i32;
++    let visible_rows = ((available as i32 - top - footer - gap) / card_h).min(desired_rows);
++    if width < 124 * scale || visible_rows < 1 {
++        return None;
++    }
++    let card_w = (width as i32 - 2 * padding) / columns as i32;
++    let grid_h = visible_rows * card_h;
++    let height = top + grid_h + footer;
++    let logout_x = width as i32 - padding - 86 * unit;
++    let logout_y = top + grid_h + 4 * unit;
++    let mut window = Window::new_flags(
++        x,
++        available as i32 - height - gap,
++        width,
++        height as u32,
++        "Could applications",
++        &[WindowFlag::Borderless, WindowFlag::Transparent],
++    )?;
++
++    let mut query = String::new();
++    let mut matches = matching(packages, &query);
++    let mut selected = 0usize;
++    let mut first_row = 0usize;
++    let mut mouse = (-1, -1);
++    let mut held = false;
++    loop {
++        let row = selected / columns;
++        first_row = first_row
++            .min(row)
++            .max((row + 1).saturating_sub(visible_rows as usize));
++
++        window.set(Color::rgba(0, 0, 0, 0));
++        window.rounded_rect(0, 0, width, height as u32, 14 * scale, true, SURFACE);
++        if !compact {
++            font.render("Could", 22.0 * scale as f32)
++                .draw(&mut window, padding, 9 * unit, ACCENT);
++        }
++        window.rounded_rect(
++            padding,
++            field_y,
++            width - 24 * scale,
++            33 * scale,
++            8 * scale,
++            true,
++            FIELD,
++        );
++        let inner = (padding + 10 * unit, width - 44 * scale);
++        let shown = if query.is_empty() {
++            language.text("start.search", "Search apps or categories")
++        } else {
++            &query
++        };
++        let text = font.render(shown, 14.0 * scale as f32);
++        let offset = if query.is_empty() {
++            0
++        } else {
++            text.width().saturating_sub(inner.1)
++        };
++        text.draw_clipped(
++            &mut window,
++            inner.0 - offset as i32,
++            field_y + 8 * unit,
++            inner.0,
++            inner.1,
++            if query.is_empty() { MUTED } else { TEXT_COLOR },
++        );
++        let caret = if query.is_empty() {
++            0
++        } else {
++            text.width().min(inner.1)
++        };
++        window.rect(
++            inner.0 - 2 * unit + caret as i32,
++            field_y + 8 * unit,
++            scale,
++            16 * scale,
++            ACCENT,
++        );
++        if !compact {
++            font.render(
++                if query.is_empty() {
++                    language.text("start.apps", "Applications")
++                } else {
++                    language.text("start.results", "Search results")
++                },
++                15.0 * scale as f32,
++            )
++            .draw(&mut window, padding, 78 * unit, TEXT_COLOR);
++        }
++
++        if matches.is_empty() {
++            font.render(
++                language.text("start.empty", "No matching apps"),
++                14.0 * scale as f32,
++            )
++            .draw_clipped(
++                &mut window,
++                padding,
++                top + 12 * unit,
++                padding,
++                width - 24 * scale,
++                MUTED,
++            );
++        }
++        for (i, &index) in matches
++            .iter()
++            .enumerate()
++            .skip(first_row * columns)
++            .take(visible_rows as usize * columns)
++        {
++            let left = padding + (i % columns) as i32 * card_w;
++            let y = top + (i / columns - first_row) as i32 * card_h;
++            let package = &mut packages[index];
++            window.rounded_rect(
++                left,
++                y,
++                (card_w - gap) as u32,
++                (card_h - gap) as u32,
++                8 * scale,
++                true,
++                if i == selected {
++                    BAR_HIGHLIGHT_COLOR
++                } else {
++                    FIELD
++                },
++            );
++            let icon = package.icon_small.image();
++            if icon.width() != 0 {
++                window.image(
++                    left + (card_w - gap - icon.width() as i32) / 2,
++                    y + 4 * unit,
++                    icon.width(),
++                    icon.height(),
++                    icon.data(),
++                );
++            }
++            let label = font.render(&package.name, 14.0 * scale as f32);
++            let clip = (card_w - gap - 12 * unit) as u32;
++            let label_x = left + 6 * unit + (clip.saturating_sub(label.width()) / 2) as i32;
++            label.draw_clipped(
++                &mut window,
++                label_x,
++                y + 39 * unit,
++                left + 6 * unit,
++                clip,
++                TEXT_COLOR,
++            );
++        }
++
++        let count = if matches.is_empty() {
++            language.text("start.zero", "0 apps").to_string()
++        } else {
++            format!("{} / {}", selected + 1, matches.len())
++        };
++        if logout_x - padding >= 28 * unit {
++            font.render(&count, 13.0 * scale as f32).draw_clipped(
++                &mut window,
++                padding,
++                logout_y + 7 * unit,
++                padding,
++                (logout_x - padding - gap) as u32,
++                MUTED,
++            );
++        }
++        window.rounded_rect(
++            logout_x,
++            logout_y,
++            86 * scale,
++            28 * scale,
++            7 * scale,
++            true,
++            FIELD,
++        );
++        font.render(
++            language.text("start.logout", "Sign out"),
++            13.0 * scale as f32,
++        )
++        .draw(
++            &mut window,
++            logout_x + 12 * unit,
++            logout_y + 6 * unit,
++            TEXT_COLOR,
++        );
++        window.sync();
++
++        for event in window.events() {
++            let last = matches.len().saturating_sub(1);
++            match event.to_option() {
++                EventOption::Key(key) if key.pressed => match key.scancode {
++                    K_ESC => return None,
++                    K_ENTER => {
++                        if let Some(&index) = matches.get(selected) {
++                            return Some(Choice::Launch(packages[index].exec.clone()));
++                        }
++                    }
++                    K_UP => selected = selected.saturating_sub(columns),
++                    K_DOWN => selected = (selected + columns).min(last),
++                    K_LEFT => selected = selected.saturating_sub(1),
++                    K_RIGHT => selected = (selected + 1).min(last),
++                    K_BKSP => {
++                        query.pop();
++                        selected = 0;
++                        matches = matching(packages, &query);
++                    }
++                    _ => (),
++                },
++                EventOption::TextInput(event)
++                    if !event.character.is_control() && query.len() < 256 =>
++                {
++                    query.push(event.character);
++                    selected = 0;
++                    matches = matching(packages, &query);
++                }
++                EventOption::Mouse(event) => mouse = (event.x, event.y),
++                EventOption::Button(event) => {
++                    if event.left && !held {
++                        let (mx, my) = mouse;
++                        if (logout_x..logout_x + 86 * unit).contains(&mx)
++                            && (logout_y..logout_y + 28 * unit).contains(&my)
++                        {
++                            return Some(Choice::Logout);
++                        }
++                        let (gx, gy) = (mx - padding, my - top);
++                        if (0..card_w * columns as i32).contains(&gx)
++                            && (0..grid_h).contains(&gy)
++                            && gx % card_w < card_w - gap
++                            && gy % card_h < card_h - gap
++                        {
++                            let index = (first_row + (gy / card_h) as usize) * columns
++                                + (gx / card_w) as usize;
++                            if let Some(&package) = matches.get(index) {
++                                return Some(Choice::Launch(packages[package].exec.clone()));
++                            }
++                        }
++                    }
++                    held = event.left;
++                }
++                EventOption::Scroll(event) if event.y < 0 => {
++                    selected = (selected + columns).min(last)
++                }
++                EventOption::Scroll(event) if event.y > 0 => {
++                    selected = selected.saturating_sub(columns)
++                }
++                EventOption::Focus(event) if !event.focused => return None,
++                EventOption::Quit(_) => return None,
++                _ => (),
++            }
++        }
++    }
++}
 diff --git a/launcher/src/theme.rs b/launcher/src/theme.rs
-index eceaf12..05b79a7 100644
+index eceaf12..5ba928d 100644
 --- a/launcher/src/theme.rs
 +++ b/launcher/src/theme.rs
 @@ -1,6 +1,6 @@
  use orbclient::Color;
- 
+
 -pub const BAR_COLOR: Color = Color::rgba(0x1B, 0x1B, 0x1B, 224);
 -pub const BAR_HIGHLIGHT_COLOR: Color = Color::rgba(0x36, 0x36, 0x36, 224);
-+pub const BAR_COLOR: Color = Color::rgba(0x0B, 0x31, 0x38, 232);
-+pub const BAR_HIGHLIGHT_COLOR: Color = Color::rgba(0x22, 0x79, 0x7B, 224);
- pub const TEXT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);
- pub const TEXT_HIGHLIGHT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);
+-pub const TEXT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);
+-pub const TEXT_HIGHLIGHT_COLOR: Color = Color::rgb(0xE7, 0xE7, 0xE7);
++pub const BAR_COLOR: Color = Color::rgba(231, 246, 243, 248);
++pub const BAR_HIGHLIGHT_COLOR: Color = Color::rgb(186, 227, 218);
++pub const TEXT_COLOR: Color = Color::rgb(20, 55, 59);
++pub const TEXT_HIGHLIGHT_COLOR: Color = Color::rgb(20, 55, 59);
+diff --git a/launcher/src/tray.rs b/launcher/src/tray.rs
+new file mode 100644
+index 0000000..aeae59e
+--- /dev/null
++++ b/launcher/src/tray.rs
+@@ -0,0 +1,776 @@
++use std::collections::VecDeque;
++use std::fs;
++use std::io;
++use std::mem::MaybeUninit;
++use std::net::IpAddr;
++use std::path::Path;
++use std::process::Command;
++use std::sync::mpsc::{self, Receiver, TryRecvError};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use libredox::{call, flag};
++use orbclient::{Color, Renderer, Window};
++use orbfont::Font;
++
++use crate::theme::TEXT_COLOR;
++
++mod keymap;
++mod layout;
++mod popup;
++mod sources;
++pub(super) use keymap::KeymapChannel;
++pub(super) use layout::{Layout, Page};
++pub(super) use popup::{Action, Popup};
++pub(super) use sources::RELEASES;
++
++use popup::Row;
++use sources::read_status;
++
++const SURFACE: Color = Color::rgb(250, 253, 252);
++struct Accent {
++    ink: Color,
++    tint: Color,
++    hover: Color,
++}
++
++impl Accent {
++    const fn rgb(ink: (u8, u8, u8), tint: (u8, u8, u8), hover: (u8, u8, u8)) -> Self {
++        Self {
++            ink: Color::rgb(ink.0, ink.1, ink.2),
++            tint: Color::rgb(tint.0, tint.1, tint.2),
++            hover: Color::rgb(hover.0, hover.1, hover.2),
++        }
++    }
++
++    fn background(&self, hovered: bool) -> Color {
++        if hovered {
++            self.hover
++        } else {
++            self.tint
++        }
++    }
++}
++
++impl Page {
++    fn accent(self) -> Accent {
++        match self {
++            Self::Apps => Accent::rgb((35, 74, 138), (216, 232, 255), (190, 215, 252)),
++            Self::Alerts => Accent::rgb((141, 54, 31), (255, 224, 207), (250, 197, 166)),
++            Self::Updates => Accent::rgb((39, 99, 62), (217, 241, 218), (187, 226, 194)),
++            Self::Keys => Accent::rgb((95, 52, 147), (236, 220, 252), (219, 198, 245)),
++            Self::System => Accent::rgb((12, 103, 99), (218, 239, 233), (186, 227, 218)),
++        }
++    }
++}
++
++const MUTED: Color = Color::rgb(88, 114, 115);
++const SECONDARY_TEXT: Color = Color::rgb(65, 87, 91);
++use crate::could_keymap::{KEYMAPS, LAYOUT_ENV};
++
++pub struct Tray {
++    pub(crate) language: crate::language::Language,
++    cached_languages: [bool; 2],
++    language_check: Option<Receiver<Result<crate::language::Language, crate::language::Failure>>>,
++    language_message: Option<&'static str>,
++    time: String,
++    date: String,
++    network: Network,
++    volume: Option<u8>,
++    battery: bool,
++    bluetooth: bool,
++    inventory: Option<Receiver<(bool, bool)>>,
++    last_inventory: Option<Instant>,
++    keymaps: Vec<(&'static str, &'static str, &'static str)>,
++    active_key: Option<&'static str>,
++    keymap_channel: Option<KeymapChannel>,
++    alerts: VecDeque<String>,
++    unread: usize,
++    release: String,
++    release_check: Option<Receiver<Result<String, &'static str>>>,
++    last_probe: Option<Instant>,
++}
++
++enum Network {
++    Assigned(String, IpAddr),
++    NoAddress,
++    Unavailable,
++}
++
++fn interface_names(root: &Path) -> io::Result<Vec<String>> {
++    // Redox can expose the interface list as a readable scheme file.
++    if let Ok(names) = read_status(root) {
++        return Ok(names
++            .lines()
++            .map(str::trim)
++            .filter(|name| !name.is_empty())
++            .map(str::to_owned)
++            .collect());
++    }
++    fs::read_dir(root)?
++        .map(|entry| entry.map(|item| item.file_name().to_string_lossy().into_owned()))
++        .collect()
++}
++
++fn network_status() -> Network {
++    let root = Path::new("/scheme/netcfg/ifaces");
++    let Ok(interfaces) = interface_names(root) else {
++        return Network::Unavailable;
++    };
++    let mut failed = false;
++    for interface in interfaces {
++        if Path::new(&interface).file_name() != Some(interface.as_ref()) {
++            failed = true;
++            continue;
++        }
++        match read_status(&root.join(&interface).join("addr/list")) {
++            Ok(addresses) => {
++                for line in addresses.lines() {
++                    let candidate = line.trim().split('/').next().unwrap_or_default();
++                    if let Ok(address) = candidate.parse::<IpAddr>() {
++                        if !address.is_loopback() && !address.is_unspecified() {
++                            return Network::Assigned(interface, address);
++                        }
++                    }
++                }
++            }
++            Err(_) => failed = true,
++        }
++    }
++    if failed {
++        Network::Unavailable
++    } else {
++        Network::NoAddress
++    }
++}
++
++impl Tray {
++    pub fn new(keymap_channel: Option<KeymapChannel>) -> Self {
++        let available = Command::new("/usr/bin/inputd")
++            .arg("--keymaps")
++            .output()
++            .ok()
++            .filter(|output| output.status.success())
++            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
++        let keymaps: Vec<_> = KEYMAPS
++            .into_iter()
++            .filter(|(id, _, _)| {
++                available
++                    .as_ref()
++                    .is_some_and(|names| names.lines().any(|name| name.trim() == *id))
++            })
++            .collect();
++        let chosen = std::env::var(LAYOUT_ENV).ok();
++        let active_key = keymaps
++            .iter()
++            .find(|entry| Some(entry.0) == chosen.as_deref())
++            .map(|entry| entry.0);
++        Self {
++            language: crate::language::Language::load(),
++            cached_languages: [crate::language::cached("ru"), crate::language::cached("fr")],
++            language_check: None,
++            language_message: None,
++            time: "--:--".into(),
++            date: String::new(),
++            network: Network::Unavailable,
++            volume: None,
++            battery: false,
++            bluetooth: false,
++            inventory: None,
++            last_inventory: None,
++            keymaps,
++            active_key,
++            keymap_channel,
++            alerts: VecDeque::new(),
++            unread: 0,
++            release: "No check yet".into(),
++            release_check: None,
++            last_probe: None,
++        }
++    }
++
++    pub fn has_battery(&self) -> bool {
++        self.battery
++    }
++
++    pub fn notify(&mut self, message: String) {
++        const LIMIT: usize = 20;
++        self.alerts.push_front(message);
++        self.alerts.truncate(LIMIT);
++        self.unread = self.unread.saturating_add(1).min(LIMIT);
++    }
++
++    pub fn mark_read(&mut self) {
++        self.unread = 0;
++    }
++
++    pub fn clear(&mut self) {
++        self.alerts.clear();
++        self.mark_read();
++    }
++
++    pub fn change_keymap(&mut self, id: &'static str) {
++        let Some((_, _, name)) = self.keymaps.iter().find(|entry| entry.0 == id).copied() else {
++            return;
++        };
++        if let Some(channel) = self.keymap_channel.as_mut() {
++            if !channel.busy() && channel.request(id).is_err() {
++                self.keymap_channel = None;
++                self.notify(format!(
++                    "Could not select {name}; input control unavailable"
++                ));
++            }
++            return;
++        }
++        match Command::new("/usr/bin/inputd").args(["-K", id]).status() {
++            Ok(status) if status.success() => {
++                self.active_key = Some(id);
++                self.notify(format!("Keyboard layout: {name}"));
++            }
++            _ => self.notify(format!(
++                "Could not select {name}; input control unavailable"
++            )),
++        }
++    }
++
++    pub fn check_updates(&mut self) {
++        if self.release_check.is_some() {
++            return;
++        }
++        let (tx, rx) = mpsc::channel();
++        if thread::Builder::new()
++            .name("could-release-check".into())
++            .spawn(move || {
++                let _ = tx.send(sources::check_release());
++            })
++            .is_ok()
++        {
++            self.release = "Checking published releases…".into();
++            self.release_check = Some(rx);
++        } else {
++            self.release = "Could not start the release check".into();
++            self.notify(self.release.clone());
++        }
++    }
++
++    pub fn select_language(&mut self, code: &'static str) {
++        if self.language_check.is_some() {
++            return;
++        }
++        let (tx, rx) = mpsc::channel();
++        if thread::Builder::new()
++            .name("could-language".into())
++            .spawn(move || {
++                let _ = tx.send(crate::language::select(code));
++            })
++            .is_ok()
++        {
++            self.language_check = Some(rx);
++            self.language_message = Some("language.progress");
++        } else {
++            self.language_message = Some("language.storage");
++        }
++    }
++
++    pub fn update(&mut self) {
++        if let Some((id, success, connected)) =
++            self.keymap_channel.as_mut().and_then(KeymapChannel::poll)
++        {
++            if !connected {
++                self.keymap_channel = None;
++            }
++            let name = self
++                .keymaps
++                .iter()
++                .find(|entry| entry.0 == id)
++                .map_or(id, |entry| entry.2);
++            if success {
++                self.active_key = Some(id);
++                self.notify(format!("Keyboard layout: {name}"));
++            } else {
++                self.notify(format!(
++                    "Could not select {name}; input control unavailable"
++                ));
++            }
++        }
++        if let Some(rx) = self.language_check.as_ref() {
++            let result = match rx.try_recv() {
++                Ok(result) => Some(result),
++                Err(TryRecvError::Disconnected) => Some(Err(crate::language::Failure::Storage)),
++                Err(TryRecvError::Empty) => None,
++            };
++            if let Some(result) = result {
++                self.language_check = None;
++                self.language_message = Some(match result {
++                    Ok(language) => {
++                        self.cached_languages =
++                            [crate::language::cached("ru"), crate::language::cached("fr")];
++                        self.language = language;
++                        "language.applied"
++                    }
++                    Err(crate::language::Failure::Network) => "language.connection",
++                    Err(crate::language::Failure::Invalid) => "language.invalid",
++                    Err(crate::language::Failure::Storage) => "language.storage",
++                });
++            }
++        }
++        if let Ok(now) = call::clock_gettime(flag::CLOCK_REALTIME) {
++            let mut tm = MaybeUninit::<libc::tm>::uninit();
++            let timestamp = now.tv_sec as libc::time_t;
++            // gmtime_r initializes the caller-owned struct on success.
++            if !unsafe { libc::gmtime_r(&timestamp, tm.as_mut_ptr()) }.is_null() {
++                let utc = unsafe { tm.assume_init() };
++                self.time = format!("{:02}:{:02}", utc.tm_hour, utc.tm_min);
++                self.date = format!(
++                    "{:04}-{:02}-{:02}",
++                    utc.tm_year + 1900,
++                    utc.tm_mon + 1,
++                    utc.tm_mday
++                );
++            }
++        }
++        if self
++            .last_probe
++            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
++        {
++            self.network = network_status();
++            self.volume = read_status(Path::new("/scheme/audio/volume"))
++                .ok()
++                .and_then(|value| value.trim().parse::<u8>().ok())
++                .filter(|volume| *volume <= 100);
++            self.last_probe = Some(Instant::now());
++        }
++        if let Some(rx) = self.inventory.as_ref() {
++            match rx.try_recv() {
++                Ok((battery, bluetooth)) => {
++                    self.battery = battery;
++                    self.bluetooth = bluetooth;
++                    self.inventory = None;
++                }
++                Err(TryRecvError::Disconnected) => self.inventory = None,
++                Err(TryRecvError::Empty) => (),
++            }
++        }
++        if self.inventory.is_none()
++            && self
++                .last_inventory
++                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
++        {
++            let (tx, rx) = mpsc::channel();
++            if thread::Builder::new()
++                .name("could-device-info".into())
++                .spawn(move || {
++                    let _ = tx.send((
++                        sources::battery_detected(),
++                        sources::bluetooth_adapter_detected(),
++                    ));
++                })
++                .is_ok()
++            {
++                self.inventory = Some(rx);
++            }
++            self.last_inventory = Some(Instant::now());
++        }
++        if let Some(rx) = self.release_check.as_ref() {
++            let result = match rx.try_recv() {
++                Ok(result) => Some(result),
++                Err(TryRecvError::Disconnected) => Some(Err("Release check ended unexpectedly")),
++                Err(TryRecvError::Empty) => None,
++            };
++            if let Some(result) = result {
++                self.release_check = None;
++                self.release = match result {
++                    Ok(tag) => format!("Latest published release: {tag}"),
++                    Err(message) => message.into(),
++                };
++                self.notify(self.release.clone());
++            }
++        }
++    }
++
++    pub fn draw(
++        &self,
++        window: &mut Window,
++        font: &Font,
++        layout: &Layout,
++        height: u32,
++        active: Option<Page>,
++        app_count: usize,
++    ) {
++        let scale = layout.scale;
++        let s = scale as i32;
++        if layout.width <= 10 * scale {
++            return;
++        }
++        if layout.full {
++            for (index, page) in Page::ALL.into_iter().take(4).enumerate() {
++                let x = layout.button_x(index as u32) as i32;
++                let accent = page.accent();
++                window.rounded_rect(
++                    x + 1 * s,
++                    5 * s,
++                    31 * scale,
++                    height - 10 * scale,
++                    8 * scale,
++                    true,
++                    accent.background(active == Some(page)),
++                );
++                match page {
++                    Page::Apps => {
++                        for dy in [18, 23, 28] {
++                            window.rect(x + 10 * s, dy * s, 14 * scale, 2 * scale, accent.ink);
++                        }
++                        if app_count > 0 {
++                            window.rounded_rect(
++                                x + 23 * s,
++                                11 * s,
++                                6 * scale,
++                                6 * scale,
++                                3 * scale,
++                                true,
++                                accent.ink,
++                            );
++                        }
++                    }
++                    Page::Alerts => {
++                        window.rounded_rect(
++                            x + 11 * s,
++                            15 * s,
++                            12 * scale,
++                            13 * scale,
++                            5 * scale,
++                            true,
++                            accent.ink,
++                        );
++                        window.rect(x + 9 * s, 26 * s, 16 * scale, 2 * scale, accent.ink);
++                        window.rect(x + 15 * s, 30 * s, 4 * scale, 2 * scale, accent.ink);
++                        if self.unread > 0 {
++                            window.rounded_rect(
++                                x + 23 * s,
++                                10 * s,
++                                6 * scale,
++                                6 * scale,
++                                3 * scale,
++                                true,
++                                Color::rgb(169, 36, 52),
++                            );
++                        }
++                    }
++                    Page::Updates => {
++                        window.line(x + 17 * s, 15 * s, x + 17 * s, 29 * s, accent.ink);
++                        window.line(x + 12 * s, 20 * s, x + 17 * s, 15 * s, accent.ink);
++                        window.line(x + 17 * s, 15 * s, x + 22 * s, 20 * s, accent.ink);
++                        window.rect(x + 11 * s, 31 * s, 12 * scale, scale, accent.ink);
++                    }
++                    Page::Keys => {
++                        let badge = self
++                            .active_key
++                            .and_then(|id| self.keymaps.iter().find(|key| key.0 == id))
++                            .map_or("KEY", |key| key.1);
++                        let text = font.render(badge, 12.0 * scale as f32);
++                        text.draw_clipped(
++                            window,
++                            x + (34 * scale).saturating_sub(text.width()) as i32 / 2,
++                            17 * s,
++                            x,
++                            31 * scale,
++                            accent.ink,
++                        );
++                    }
++                    Page::System => unreachable!(),
++                }
++            }
++        }
++        let status_x = if layout.full {
++            layout.button_x(4)
++        } else {
++            layout.left
++        };
++        let status_width = layout.left + layout.width - status_x;
++        let x = status_x as i32;
++        let system = Page::System.accent();
++        let background = system.background(active == Some(Page::System));
++        window.rounded_rect(
++            x + 2 * s,
++            5 * s,
++            status_width - 7 * scale,
++            height - 10 * scale,
++            9 * scale,
++            true,
++            background,
++        );
++        let mut clock_x = x + 6 * s;
++        if layout.full {
++            let net = if matches!(&self.network, Network::Assigned(..)) {
++                system.ink
++            } else {
++                MUTED
++            };
++            let audio = if matches!(self.volume, Some(1..=100)) {
++                Page::Keys.accent().ink
++            } else {
++                MUTED
++            };
++            draw_network(window, x + 10 * s, 16 * s, s, net);
++            draw_audio(window, x + 33 * s, 16 * s, s, audio, self.volume);
++            draw_bluetooth(
++                window,
++                x + 57 * s,
++                16 * s,
++                s,
++                if self.bluetooth {
++                    Page::Apps.accent().ink
++                } else {
++                    MUTED
++                },
++            );
++            if self.battery {
++                draw_battery(
++                    window,
++                    x + 77 * s,
++                    18 * s,
++                    s,
++                    Page::Updates.accent().ink,
++                    background,
++                );
++            }
++            clock_x = x + (73 + if self.battery { 24 } else { 0 }) * s;
++            window.rect(
++                clock_x - 3 * s,
++                12 * s,
++                scale,
++                24 * scale,
++                Color::rgb(181, 216, 209),
++            );
++        }
++        let clock_width = (x + status_width as i32 - clock_x - 8 * s).max(0) as u32;
++        let time = font.render(&self.time, 16.0 * scale as f32);
++        let time_x = clock_x + (clock_width.saturating_sub(time.width()) / 2) as i32;
++        let time_y = if layout.full && !self.date.is_empty() {
++            8
++        } else {
++            15
++        } * s;
++        time.draw_clipped(window, time_x, time_y, clock_x, clock_width, TEXT_COLOR);
++        if layout.full && !self.date.is_empty() {
++            let date = font.render(&self.date, 12.0 * scale as f32);
++            let date_x = clock_x + (clock_width.saturating_sub(date.width()) / 2) as i32;
++            date.draw_clipped(window, date_x, 27 * s, clock_x, clock_width, SECONDARY_TEXT);
++        }
++    }
++
++    pub fn draw_popup(&mut self, popup: &mut Popup, font: &Font, running: &[String], scale: u32) {
++        if !popup.languages && popup.page == Page::Alerts && !self.alerts.is_empty() {
++            self.mark_read();
++        }
++        let tr = |key, fallback| self.language.text(key, fallback);
++        let rows = if popup.languages {
++            let detail = self
++                .language_message
++                .map(|key| {
++                    let fallback = match key {
++                        "language.progress" => "Downloading and checking…",
++                        "language.applied" => "Panel language changed",
++                        "language.connection" => "Download failed. Check the network and release.",
++                        "language.invalid" => "Language pack is invalid or incompatible.",
++                        _ => "Could not save the language.",
++                    };
++                    tr(key, fallback).to_owned()
++                })
++                .unwrap_or_else(|| tr("language.hint", "Keyboard layout is separate").to_owned());
++            let mut rows = vec![Row::new(tr("language.back", "Back to System"), detail)
++                .button(Action::LanguageBack)];
++            for (code, name) in [("en", "English"), ("ru", "Русский"), ("fr", "Français")] {
++                let description = if self.language.code == code {
++                    tr("language.active", "Current language")
++                } else if code == "en" {
++                    tr("language.builtin", "Built in")
++                } else if (code == "ru" && self.cached_languages[0])
++                    || (code == "fr" && self.cached_languages[1])
++                {
++                    tr("language.use", "Apply downloaded pack")
++                } else {
++                    tr("language.download", "Download and apply")
++                };
++                let row = Row::new(name, description);
++                rows.push(if self.language_check.is_none() {
++                    row.button(Action::Language(code))
++                } else {
++                    row
++                });
++            }
++            rows
++        } else {
++            match popup.page {
++                Page::Apps if running.is_empty() => vec![Row::new(
++                    tr("apps.empty", "No running apps"),
++                    tr("apps.hint", "Apps started from the panel appear here"),
++                )],
++                Page::Apps => running
++                    .iter()
++                    .map(|name| Row::new(name, tr("apps.running", "Running")))
++                    .collect(),
++                Page::Alerts if self.alerts.is_empty() => {
++                    vec![Row::new(
++                        tr("alerts.empty", "No notifications"),
++                        tr("alerts.hint", "Panel messages appear here"),
++                    )]
++                }
++                Page::Alerts => {
++                    let mut rows = vec![Row::new(
++                        tr("alerts.clear", "Clear notifications"),
++                        tr("alerts.clear_hint", "Remove messages from this session"),
++                    )
++                    .button(Action::Clear)];
++                    rows.extend(
++                        self.alerts
++                            .iter()
++                            .map(|message| Row::new("Could OS", message)),
++                    );
++                    rows
++                }
++                Page::Updates => {
++                    let check = Row::new(
++                        tr("updates.check", "Check for updates"),
++                        tr("updates.check_hint", "Query the published releases"),
++                    );
++                    vec![
++                        if self.release_check.is_some() {
++                            check
++                        } else {
++                            check.button(Action::Check)
++                        },
++                        Row::new(tr("updates.status", "Release status"), &self.release),
++                        Row::new(
++                            tr("updates.page", "Release page"),
++                            tr("updates.page_hint", "Open Could OS releases in the browser"),
++                        )
++                        .button(Action::ReleasePage),
++                    ]
++                }
++                Page::Keys if self.keymaps.is_empty() => vec![Row::new(
++                    tr("keys.unavailable", "Keyboard layouts unavailable"),
++                    tr("keys.hint", "Redox did not report supported layouts"),
++                )],
++                Page::Keys => self
++                    .keymaps
++                    .iter()
++                    .map(|&(id, badge, name)| {
++                        let selected = self.active_key == Some(id);
++                        Row::new(
++                            name,
++                            if selected {
++                                format!("{badge} • {}", tr("keys.selected", "Selected"))
++                            } else {
++                                badge.into()
++                            },
++                        )
++                        .button(Action::Keymap(id))
++                    })
++                    .collect(),
++                Page::System => {
++                    let stamp = if self.date.is_empty() {
++                        tr("system.clock_unavailable", "Clock unavailable").into()
++                    } else {
++                        format!("{}  •  {} UTC", self.date, self.time)
++                    };
++                    let address = match &self.network {
++                        Network::Assigned(interface, address) => {
++                            format!("{interface}  •  {address}")
++                        }
++                        Network::NoAddress => {
++                            tr("system.network_empty", "No interface IP address").into()
++                        }
++                        Network::Unavailable => {
++                            tr("system.unavailable", "Status unavailable").into()
++                        }
++                    };
++                    let volume = self.volume.map_or_else(
++                        || tr("system.volume_unavailable", "Volume unavailable").into(),
++                        |value| format!("{}: {value}%", tr("system.volume", "Volume")),
++                    );
++                    let bluetooth = if self.bluetooth {
++                        tr(
++                            "system.bluetooth_present",
++                            "USB adapter detected; pairing unavailable",
++                        )
++                    } else {
++                        tr("system.bluetooth_absent", "Adapter not reported by Redox")
++                    };
++                    let mut rows = vec![
++                        Row::new(
++                            tr("language.open", "Interface language"),
++                            tr(
++                                "language.open_hint",
++                                "Download a language for the panel and app menu",
++                            ),
++                        )
++                        .button(Action::LanguageMenu),
++                        Row::new(tr("system.clock", "Clock"), stamp),
++                        Row::new(tr("system.network", "Network"), address),
++                        Row::new(tr("system.bluetooth", "Bluetooth"), bluetooth),
++                        Row::new(tr("system.sound", "Sound"), volume),
++                    ];
++                    if self.battery {
++                        rows.push(Row::new(
++                            tr("system.battery", "Battery"),
++                            tr("system.battery_hint", "Detected; charge not reported"),
++                        ));
++                    }
++                    rows
++                }
++            }
++        };
++        popup.draw(font, &rows, scale, &self.language);
++    }
++}
++
++fn draw_bluetooth(window: &mut Window, x: i32, y: i32, s: i32, color: Color) {
++    for (a, b, c, d) in [
++        (5, 0, 5, 16),
++        (5, 0, 10, 4),
++        (10, 4, 0, 13),
++        (0, 3, 10, 12),
++        (10, 12, 5, 16),
++    ] {
++        window.line(x + a * s, y + b * s, x + c * s, y + d * s, color);
++    }
++}
++
++fn draw_battery(window: &mut Window, x: i32, y: i32, s: i32, ink: Color, background: Color) {
++    window.rect(x, y, 17 * s as u32, 11 * s as u32, ink);
++    window.rect(
++        x + 2 * s,
++        y + 2 * s,
++        13 * s as u32,
++        7 * s as u32,
++        background,
++    );
++    window.rect(x + 17 * s, y + 3 * s, 2 * s as u32, 5 * s as u32, ink);
++}
++
++fn draw_network(window: &mut Window, x: i32, y: i32, s: i32, color: Color) {
++    let width = (17 * s) as u32;
++    let thick = (2 * s) as u32;
++    window.rect(x, y, width, thick, color);
++    window.rect(x, y + 9 * s, width, thick, color);
++    window.rect(x, y, thick, (11 * s) as u32, color);
++    window.rect(x + 15 * s, y, thick, (11 * s) as u32, color);
++    window.rect(x + 7 * s, y + 10 * s, thick, (5 * s) as u32, color);
++    window.rect(x + 4 * s, y + 14 * s, (9 * s) as u32, thick, color);
++}
++
++fn draw_audio(window: &mut Window, x: i32, y: i32, s: i32, color: Color, volume: Option<u8>) {
++    window.rect(x, y + 5 * s, (4 * s) as u32, (6 * s) as u32, color);
++    window.rect(x + 4 * s, y + 2 * s, (3 * s) as u32, (12 * s) as u32, color);
++    if matches!(volume, Some(1..=100)) {
++        window.line(x + 10 * s, y + 4 * s, x + 13 * s, y + 7 * s, color);
++        window.line(x + 13 * s, y + 7 * s, x + 10 * s, y + 11 * s, color);
++    } else if volume.is_some() {
++        for (a, b) in [(5, 11), (11, 5)] {
++            window.line(x + 10 * s, y + a * s, x + 16 * s, y + b * s, color);
++        }
++    } else {
++        window.line(x + 10 * s, y + 8 * s, x + 16 * s, y + 8 * s, color);
++    }
++}
+diff --git a/launcher/src/tray/keymap.rs b/launcher/src/tray/keymap.rs
+new file mode 100644
+index 0000000..2ef1a4a
+--- /dev/null
++++ b/launcher/src/tray/keymap.rs
+@@ -0,0 +1,66 @@
++use std::io::{self, Read, Write};
++use std::os::fd::FromRawFd;
++use std::os::unix::net::UnixStream;
++use std::time::{Duration, Instant};
++
++use crate::could_keymap::{decode, encode, CHANNEL_ENV, REJECTED};
++
++pub(crate) struct KeymapChannel {
++    stream: UnixStream,
++    pending: Option<(&'static str, Instant)>,
++}
++
++impl KeymapChannel {
++    // Called at program entry, before making threads or opening windows.
++    pub(crate) fn from_env() -> Option<Self> {
++        let value = std::env::var(CHANNEL_ENV).ok();
++        std::env::remove_var(CHANNEL_ENV);
++        let fd = value?.parse::<i32>().ok().filter(|&fd| fd > 2)?;
++        // The login program transfers this descriptor. After checking it
++        // exists, mark it close-on-exec before the launcher starts any apps.
++        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
++        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
++            return None;
++        }
++        let stream = unsafe { UnixStream::from_raw_fd(fd) };
++        stream.set_nonblocking(true).ok()?;
++        Some(Self {
++            stream,
++            pending: None,
++        })
++    }
++
++    pub(crate) fn busy(&self) -> bool {
++        self.pending.is_some()
++    }
++
++    pub(crate) fn request(&mut self, id: &'static str) -> io::Result<()> {
++        let value = encode(id).ok_or(io::ErrorKind::InvalidInput)?;
++        self.stream.write_all(&[value])?;
++        self.pending = Some((id, Instant::now()));
++        Ok(())
++    }
++
++    // A successful reply must echo the byte for the outstanding request.
++    // Disconnect on a timeout so a late reply cannot match a later request.
++    pub(crate) fn poll(&mut self) -> Option<(&'static str, bool, bool)> {
++        let (id, since) = self.pending?;
++        let mut reply = [0];
++        let (success, connected) = match self.stream.read(&mut reply) {
++            Ok(1) if decode(reply[0]) == Some(id) => (true, true),
++            Ok(1) if reply[0] == REJECTED => (false, true),
++            Ok(_) => (false, false),
++            Err(err)
++                if matches!(
++                    err.kind(),
++                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
++                ) && since.elapsed() < Duration::from_secs(5) =>
++            {
++                return None
++            }
++            Err(_) => (false, false),
++        };
++        self.pending = None;
++        Some((id, success, connected))
++    }
++}
+diff --git a/launcher/src/tray/layout.rs b/launcher/src/tray/layout.rs
+new file mode 100644
+index 0000000..a240015
+--- /dev/null
++++ b/launcher/src/tray/layout.rs
+@@ -0,0 +1,118 @@
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) enum Page {
++    Apps,
++    Alerts,
++    Updates,
++    Keys,
++    System,
++}
++
++impl Page {
++    pub const ALL: [Self; 5] = [
++        Self::Apps,
++        Self::Alerts,
++        Self::Updates,
++        Self::Keys,
++        Self::System,
++    ];
++
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Apps => "Apps",
++            Self::Alerts => "Inbox",
++            Self::Updates => "Updates",
++            Self::Keys => "Keys",
++            Self::System => "System",
++        }
++    }
++}
++
++pub(crate) struct Layout {
++    pub left: u32,
++    pub width: u32,
++    pub apps_x: u32,
++    pub full: bool,
++    pub scale: u32,
++}
++
++impl Layout {
++    const BUTTON: u32 = 34;
++
++    pub fn new(screen: u32, app_width: u32, scale: u32, battery: bool) -> Self {
++        let wide = (Self::BUTTON * 4 + 148 + u32::from(battery) * 24) * scale;
++        let full = screen.saturating_sub(app_width) >= wide;
++        let width = screen.min(if full { wide } else { 68 * scale });
++        let left = screen - width;
++        let centered = screen.saturating_sub(app_width) / 2;
++        let apps_x = if centered.saturating_add(app_width) <= left {
++            centered
++        } else {
++            0
++        };
++        Self {
++            left,
++            width,
++            apps_x,
++            full,
++            scale,
++        }
++    }
++
++    pub fn fits_app(&self, x: u32, width: u32) -> bool {
++        width > 0 && x.saturating_add(width) <= self.left
++    }
++
++    pub fn button_x(&self, index: u32) -> u32 {
++        self.left + index * Self::BUTTON * self.scale
++    }
++
++    pub fn page_at(&self, x: i32) -> Option<Page> {
++        let x = u32::try_from(x).ok()?;
++        let relative = x.checked_sub(self.left)?;
++        if relative >= self.width {
++            return None;
++        }
++        if self.full {
++            Some(Page::ALL[(relative / (Self::BUTTON * self.scale)).min(4) as usize])
++        } else {
++            Some(Page::System)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Layout, Page};
++
++    #[test]
++    fn wide_desktop_routes_each_button_and_keeps_apps_centered() {
++        let layout = Layout::new(1280, 288, 1, false);
++        assert_eq!(layout.apps_x, 496);
++        assert!(layout.full && layout.fits_app(layout.apps_x, 288));
++        assert_eq!(layout.page_at(layout.left as i32 - 1), None);
++        for (index, page) in Page::ALL.into_iter().enumerate() {
++            assert_eq!(
++                layout.page_at(layout.button_x(index as u32) as i32),
++                Some(page)
++            );
++        }
++        assert_eq!(layout.page_at(1280), None);
++    }
++
++    #[test]
++    fn narrow_desktop_has_an_entry_point_without_app_overlap() {
++        let layout = Layout::new(320, 288, 1, false);
++        assert_eq!(layout.apps_x, 0);
++        assert!(!layout.full);
++        assert!(layout.fits_app(192, 48));
++        assert!(!layout.fits_app(240, 48));
++        assert_eq!(layout.page_at(252), Some(Page::System));
++    }
++
++    #[test]
++    fn battery_only_reserves_space_when_detected() {
++        let desktop = Layout::new(1280, 288, 1, false);
++        let laptop = Layout::new(1280, 288, 1, true);
++        assert_eq!(laptop.width - desktop.width, 24);
++    }
++}
+diff --git a/launcher/src/tray/popup.rs b/launcher/src/tray/popup.rs
+new file mode 100644
+index 0000000..5d22815
+--- /dev/null
++++ b/launcher/src/tray/popup.rs
+@@ -0,0 +1,250 @@
++use orbclient::{Color, EventOption, Renderer, Window, WindowFlag, K_DOWN, K_ESC, K_UP};
++use orbfont::Font;
++
++use super::{Page, MUTED, SECONDARY_TEXT, SURFACE, TEXT_COLOR};
++
++#[derive(Clone, Copy)]
++pub(crate) enum Action {
++    Page(Page),
++    Check,
++    ReleasePage,
++    Keymap(&'static str),
++    Clear,
++    LanguageMenu,
++    LanguageBack,
++    Language(&'static str),
++    Close,
++}
++
++pub(super) struct Row {
++    title: String,
++    detail: String,
++    action: Option<Action>,
++}
++
++impl Row {
++    pub fn new(title: impl Into<String>, detail: impl Into<String>) -> Self {
++        Self {
++            title: title.into(),
++            detail: detail.into(),
++            action: None,
++        }
++    }
++
++    pub fn button(mut self, action: Action) -> Self {
++        self.action = Some(action);
++        self
++    }
++}
++
++pub(crate) struct Popup {
++    pub window: Window,
++    pub page: Page,
++    pub languages: bool,
++    mouse: (i32, i32),
++    held: bool,
++    offset: usize,
++    hot: Vec<(u32, u32, u32, u32, Action)>,
++}
++
++impl Popup {
++    pub fn open(page: Page, screen: u32, bar_top: u32, scale: u32) -> Option<Self> {
++        let width = screen.saturating_sub(12 * scale).min(432 * scale);
++        let height = bar_top.saturating_sub(6 * scale).min(314 * scale);
++        if width < 170 * scale || height < 100 * scale {
++            return None;
++        }
++        let window = Window::new_flags(
++            (screen - width - 6 * scale) as i32,
++            (bar_top - height - 6 * scale) as i32,
++            width,
++            height,
++            "Could system tray",
++            &[
++                WindowFlag::Async,
++                WindowFlag::Borderless,
++                WindowFlag::Transparent,
++            ],
++        )?;
++        Some(Self {
++            window,
++            page,
++            languages: false,
++            mouse: (-1, -1),
++            held: false,
++            offset: 0,
++            hot: Vec::new(),
++        })
++    }
++
++    pub fn select(&mut self, page: Page) {
++        self.page = page;
++        self.languages = false;
++        self.offset = 0;
++    }
++
++    pub fn show_languages(&mut self) {
++        self.page = Page::System;
++        self.languages = true;
++        self.offset = 0;
++    }
++
++    pub fn process_events(&mut self) -> Option<Action> {
++        let mut action = None;
++        for event in self.window.events() {
++            match event.to_option() {
++                EventOption::Key(key) if key.pressed && key.scancode == K_ESC => {
++                    return Some(Action::Close)
++                }
++                EventOption::Focus(focus) if !focus.focused => return Some(Action::Close),
++                EventOption::Quit(_) => return Some(Action::Close),
++                EventOption::Mouse(mouse) => self.mouse = (mouse.x, mouse.y),
++                EventOption::Button(button) => {
++                    if button.left && !self.held {
++                        if let (Ok(x), Ok(y)) =
++                            (u32::try_from(self.mouse.0), u32::try_from(self.mouse.1))
++                        {
++                            action = self.hot.iter().find_map(|&(left, top, w, h, action)| {
++                                ((left..left + w).contains(&x) && (top..top + h).contains(&y))
++                                    .then_some(action)
++                            });
++                        }
++                    }
++                    self.held = button.left;
++                }
++                EventOption::Scroll(scroll) if scroll.y < 0 => {
++                    self.offset = self.offset.saturating_add(1)
++                }
++                EventOption::Scroll(scroll) if scroll.y > 0 => {
++                    self.offset = self.offset.saturating_sub(1)
++                }
++                EventOption::Key(key) if key.pressed && key.scancode == K_DOWN => {
++                    self.offset = self.offset.saturating_add(1)
++                }
++                EventOption::Key(key) if key.pressed && key.scancode == K_UP => {
++                    self.offset = self.offset.saturating_sub(1)
++                }
++                _ => (),
++            }
++        }
++        action
++    }
++
++    pub(super) fn draw(
++        &mut self,
++        font: &Font,
++        rows: &[Row],
++        scale: u32,
++        language: &crate::language::Language,
++    ) {
++        let w = self.window.width();
++        let h = self.window.height();
++        let inset = 10 * scale;
++        let tab = (w - inset * 2) / Page::ALL.len() as u32;
++        let tab_y = 10 * scale;
++        let tab_h = 30 * scale;
++        self.window.set(Color::rgba(0, 0, 0, 0));
++        self.window
++            .rounded_rect(0, 0, w, h, 13 * scale, true, SURFACE);
++        self.hot.clear();
++        for (index, page) in Page::ALL.into_iter().enumerate() {
++            let x = inset + index as u32 * tab;
++            let box_w = tab - 3 * scale;
++            let accent = page.accent();
++            let selected = page == self.page;
++            self.window.rounded_rect(
++                x as i32,
++                tab_y as i32,
++                box_w,
++                tab_h,
++                7 * scale,
++                true,
++                accent.background(selected),
++            );
++            if selected {
++                self.window.rect(
++                    (x + 8 * scale) as i32,
++                    (tab_y + tab_h - 4 * scale) as i32,
++                    box_w - 16 * scale,
++                    scale,
++                    accent.ink,
++                );
++            }
++            let text = font.render(
++                language.text(
++                    match page {
++                        Page::Apps => "tray.apps",
++                        Page::Alerts => "tray.alerts",
++                        Page::Updates => "tray.updates",
++                        Page::Keys => "tray.keys",
++                        Page::System => "tray.system",
++                    },
++                    page.label(),
++                ),
++                if w < 320 * scale { 11.0 } else { 14.0 } * scale as f32,
++            );
++            text.draw_clipped(
++                &mut self.window,
++                (x + box_w.saturating_sub(text.width()) / 2) as i32,
++                (tab_y + 7 * scale) as i32,
++                x as i32,
++                box_w,
++                accent.ink,
++            );
++            self.hot.push((x, tab_y, box_w, tab_h, Action::Page(page)));
++        }
++        let top = 48 * scale;
++        let row_h = 44 * scale;
++        let count = ((h - top - 8 * scale) / row_h) as usize;
++        self.offset = self.offset.min(rows.len().saturating_sub(count));
++        let accent = self.page.accent();
++        for (index, row) in rows.iter().skip(self.offset).take(count).enumerate() {
++            let y = top + index as u32 * row_h;
++            let width = w - inset * 2;
++            if let Some(action) = row.action {
++                self.window.rounded_rect(
++                    inset as i32,
++                    y as i32,
++                    width,
++                    row_h - 4 * scale,
++                    7 * scale,
++                    true,
++                    accent.tint,
++                );
++                self.hot.push((inset, y, width, row_h - 4 * scale, action));
++            }
++            let x = inset + 8 * scale;
++            for (value, offset, size, color) in [
++                (
++                    &row.title,
++                    4,
++                    15.0,
++                    if row.action.is_some() {
++                        accent.ink
++                    } else {
++                        TEXT_COLOR
++                    },
++                ),
++                (&row.detail, 22, 12.0, SECONDARY_TEXT),
++            ] {
++                font.render(value, size * scale as f32).draw_clipped(
++                    &mut self.window,
++                    x as i32,
++                    (y + offset * scale) as i32,
++                    x as i32,
++                    width - 16 * scale,
++                    color,
++                );
++            }
++        }
++        if rows.len() > count && count > 0 {
++            let height = row_h * count as u32;
++            let marker = (height / rows.len() as u32 * count as u32).max(8 * scale);
++            let travel = height.saturating_sub(marker);
++            let y = top + travel * self.offset as u32 / (rows.len() - count) as u32;
++            self.window
++                .rect((w - 5 * scale) as i32, y as i32, 2 * scale, marker, MUTED);
++        }
++        self.window.sync();
++    }
++}
+diff --git a/launcher/src/tray/sources.rs b/launcher/src/tray/sources.rs
+new file mode 100644
+index 0000000..e6a846e
+--- /dev/null
++++ b/launcher/src/tray/sources.rs
+@@ -0,0 +1,148 @@
++use std::fs::{self, OpenOptions};
++use std::io::{self, Read};
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::Path;
++use std::process::Command;
++
++pub const RELEASES: &str = "https://github.com/AnskillMer/Follia-Core/releases";
++const RELEASE_FEED: &str = "https://github.com/AnskillMer/Follia-Core/releases.atom";
++
++pub fn read_status(path: &Path) -> io::Result<String> {
++    let mut bytes = [0; 4096];
++    let count = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NONBLOCK)
++        .open(path)?
++        .read(&mut bytes)?;
++    std::str::from_utf8(&bytes[..count])
++        .map(str::to_owned)
++        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
++}
++
++pub fn battery_detected() -> bool {
++    let Ok(entries) = fs::read_dir("/scheme/acpi/symbols") else {
++        return false;
++    };
++    entries.flatten().any(|entry| {
++        let name = entry.file_name();
++        let name = name.to_string_lossy();
++        (name.ends_with("_HID") || name.ends_with("_CID"))
++            && read_status(&entry.path()).is_ok_and(|data| battery_id(&data))
++    })
++}
++
++fn battery_id(data: &str) -> bool {
++    // PNP0C0A is the ACPI control-method battery hardware ID, also encoded as EISAID.
++    data.contains("\"PNP0C0A\"")
++        || data
++            .split_once("Integer(")
++            .and_then(|(_, tail)| tail.split_once(')'))
++            .and_then(|(number, _)| number.trim().parse::<u32>().ok())
++            == Some(0x0a0c_d041)
++}
++
++pub fn bluetooth_adapter_detected() -> bool {
++    let Ok(schemes) = fs::read_dir("/scheme") else {
++        return false;
++    };
++    schemes
++        .flatten()
++        .filter(|scheme| scheme.file_name().to_string_lossy().starts_with("usb."))
++        .any(|scheme| {
++            fs::read_dir(scheme.path()).is_ok_and(|ports| {
++                ports.flatten().any(|port| {
++                    port.file_name().to_string_lossy().starts_with("port")
++                        && read_status(&port.path().join("descriptors"))
++                            .is_ok_and(|data| bluetooth_class(&data))
++                })
++            })
++        })
++}
++
++fn bluetooth_class(descriptor: &str) -> bool {
++    // Only inspect the device's own fields; interface descriptors are nested after them.
++    let header = descriptor.split("\"config_descs\"").next().unwrap_or("");
++    let number = |key: &str| {
++        let (_, value) = header.split_once(key)?.1.split_once(':')?;
++        value
++            .trim_start()
++            .split([',', '}'])
++            .next()?
++            .trim()
++            .parse::<u8>()
++            .ok()
++    };
++    number("\"class\"") == Some(0xe0)
++        && number("\"sub_class\"") == Some(1)
++        && number("\"protocol\"") == Some(1)
++}
++
++pub fn check_release() -> Result<String, &'static str> {
++    let response = Command::new("/usr/bin/curl")
++        .args([
++            "--disable",
++            "--silent",
++            "--fail",
++            "--proto",
++            "=https",
++            "--max-time",
++            "10",
++            "--max-filesize",
++            "524288",
++            RELEASE_FEED,
++        ])
++        .output()
++        .map_err(|_| "Could not start the release check")?;
++    if !response.status.success() {
++        return Err("Could not reach the Could OS release feed");
++    }
++    let text = std::str::from_utf8(&response.stdout).map_err(|_| "Unexpected release feed")?;
++    latest_tag(text)
++        .map(str::to_owned)
++        .ok_or("No readable release in the feed")
++}
++
++fn latest_tag(feed: &str) -> Option<&str> {
++    let entry = feed.split_once("<entry>")?.1.split_once("</entry>")?.0;
++    let link = "https://github.com/AnskillMer/Follia-Core/releases/tag/";
++    let tail = entry.split_once(link)?.1;
++    let tag = tail
++        .split(|ch: char| matches!(ch, '\"' | '\'' | '<' | '>' | ' '))
++        .next()?;
++    (tag.len() <= 80
++        && tag.starts_with('v')
++        && tag.bytes().any(|b| b.is_ascii_digit())
++        && tag
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
++    .then_some(tag)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn uses_only_the_first_could_release_link() {
++        let matching = "<entry><link href=\"https://github.com/AnskillMer/Follia-Core/releases/tag/v0.1.0-alpha.1\"/></entry>";
++        assert_eq!(latest_tag(matching), Some("v0.1.0-alpha.1"));
++        assert_eq!(latest_tag("<entry></entry>"), None);
++        assert_eq!(
++            latest_tag("<entry><link href=\"https://example.invalid/releases/tag/v3\"/></entry>"),
++            None
++        );
++    }
++
++    #[test]
++    fn recognizes_confirmed_hardware_classes() {
++        assert!(battery_id("(value: String(\"PNP0C0A\"))"));
++        assert!(battery_id(&format!("(value: Integer({}))", 0x0a0c_d041u32)));
++        assert!(!battery_id("(value: String(\"ACPI0003\"))"));
++        assert!(bluetooth_class(
++            r#"{"class":224,"sub_class":1,"protocol":1,"config_descs":[]}"#
++        ));
++        assert!(!bluetooth_class(
++            r#"{"class":3,"sub_class":1,"protocol":1,"config_descs":[]}"#
++        ));
++    }
++}
+diff --git a/orbutils/src/orblogin/keymap.rs b/orbutils/src/orblogin/keymap.rs
+index 13f840d..a5a9cd6 100644
+--- a/orbutils/src/orblogin/keymap.rs
++++ b/orbutils/src/orblogin/keymap.rs
+@@ -1,5 +1,10 @@
+ use std::process::Command;
+
++#[cfg(target_os = "redox")]
++const INPUTD: &str = "/usr/bin/inputd";
++#[cfg(not(target_os = "redox"))]
++const INPUTD: &str = "inputd";
++
+ #[derive(Clone)]
+ pub struct KeymapState {
+     pub active: String,
+@@ -7,11 +12,11 @@ pub struct KeymapState {
+ }
+
+ impl KeymapState {
+-    pub fn new() -> Self {
+-        let active = "us".to_string();
++    pub fn new(active: &str) -> Self {
++        let active = active.to_string();
+         let mut list = vec!["us".to_string()];
+
+-        if let Ok(output) = Command::new("inputd").arg("--keymaps").output() {
++        if let Ok(output) = Command::new(INPUTD).arg("--keymaps").output() {
+             list = String::from_utf8_lossy(&output.stdout[..])
+                 .trim()
+                 .split("\n")
+@@ -28,7 +33,7 @@ impl KeymapState {
+             return false;
+         }
+
+-        if let Ok(output) = Command::new("inputd").arg("-K").arg(val).status() {
++        if let Ok(output) = Command::new(INPUTD).arg("-K").arg(val).status() {
+             if output.success() {
+                 self.active = val.to_owned();
+                 return true;
+diff --git a/orbutils/src/orblogin/main.rs b/orbutils/src/orblogin/main.rs
+index cb64226..60d3303 100644
+--- a/orbutils/src/orblogin/main.rs
++++ b/orbutils/src/orblogin/main.rs
+@@ -6,14 +6,12 @@ use orbclient::rect::Rect;
+ use std::cell::{Cell, OnceCell};
+ use std::error::Error;
+ use std::num::NonZero;
+-use std::ops::ControlFlow;
+ use std::process::Command;
+ use std::{env, io, str};
+ use winit::application::ApplicationHandler;
+-use winit::event::{ButtonSource, MouseButton, WindowEvent};
++use winit::event::WindowEvent;
+ use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
+ use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
+-use winit::keyboard::{Key, KeyCode, PhysicalKey};
+ use winit::monitor::Fullscreen;
+ use winit::window::{Window, WindowAttributes, WindowId};
+
+@@ -23,70 +21,12 @@ use orbfont::Font;
+ use redox_log::{OutputBuilder, RedoxLogger};
+ use redox_users::{All, AllUsers, Config};
+
++#[path = "../../../could-keymap.rs"]
++mod could_keymap;
+ mod keymap;
+-
+-#[derive(Clone, Copy)]
+-enum BackgroundMode {
+-    /// Do not resize the image, just center it
+-    Center,
+-    /// Resize the image to the display size
+-    Fill,
+-    /// Resize the image - keeping its aspect ratio, and fit it to the display with blank space
+-    Scale,
+-    /// Resize the image - keeping its aspect ratio, and crop to remove all blank space
+-    Zoom,
+-}
+-
+-impl BackgroundMode {
+-    fn from_str(string: &str) -> BackgroundMode {
+-        match string {
+-            "fill" => BackgroundMode::Fill,
+-            "scale" => BackgroundMode::Scale,
+-            "zoom" => BackgroundMode::Zoom,
+-            _ => BackgroundMode::Center,
+-        }
+-    }
+-}
+-
+-fn find_scale(
+-    image: &Image,
+-    mode: BackgroundMode,
+-    display_width: u32,
+-    display_height: u32,
+-) -> (u32, u32) {
+-    match mode {
+-        BackgroundMode::Center => (image.width(), image.height()),
+-        BackgroundMode::Fill => (display_width, display_height),
+-        BackgroundMode::Scale => {
+-            let d_w = display_width as f64;
+-            let d_h = display_height as f64;
+-            let i_w = image.width() as f64;
+-            let i_h = image.height() as f64;
+-
+-            let scale = if d_w / d_h > i_w / i_h {
+-                d_h / i_h
+-            } else {
+-                d_w / i_w
+-            };
+-
+-            ((i_w * scale) as u32, (i_h * scale) as u32)
+-        }
+-        BackgroundMode::Zoom => {
+-            let d_w = display_width as f64;
+-            let d_h = display_height as f64;
+-            let i_w = image.width() as f64;
+-            let i_h = image.height() as f64;
+-
+-            let scale = if d_w / d_h < i_w / i_h {
+-                d_h / i_h
+-            } else {
+-                d_w / i_w
+-            };
+-
+-            ((i_w * scale) as u32, (i_h * scale) as u32)
+-        }
+-    }
+-}
++mod screen;
++#[cfg(target_os = "redox")]
++mod session_keymap;
+
+ fn normal_usernames() -> Vec<String> {
+     let users = match AllUsers::authenticator(Config::default()) {
+@@ -109,6 +49,7 @@ fn login_command(
+     pass: &str,
+     launcher_cmd: &str,
+     launcher_args: &[String],
++    layout: &str,
+ ) -> Option<(Command, String)> {
+     let sys_users = match AllUsers::authenticator(Config::default()) {
+         Ok(users) => users,
+@@ -120,6 +61,9 @@ fn login_command(
+         Some(user) => {
+             if user.verify_passwd(&pass) {
+                 let mut command = user.login_cmd(&launcher_cmd);
++                if could_keymap::encode(layout).is_some() {
++                    command.env(could_keymap::LAYOUT_ENV, layout);
++                }
+                 for arg in launcher_args.iter() {
+                     command.arg(&arg);
+                 }
+@@ -135,17 +79,10 @@ fn login_command(
+
+ struct UiConfig {
+     font: Font,
+-
+-    image_mode: BackgroundMode,
+     image: Image,
+-
+-    btn_color_inactive: Color,
+-    btn_color_active: Color,
+-    btn_border_color: Color,
+ }
+
+ fn build_ui_config() -> Result<UiConfig, Box<dyn Error + 'static>> {
+-    // FIXME replace
+     const IMAGE_PATH: &str = if cfg!(target_os = "redox") {
+         "/usr/share/ui/login.png"
+     } else {
+@@ -154,77 +91,10 @@ fn build_ui_config() -> Result<UiConfig, Box<dyn Error + 'static>> {
+
+     Ok(UiConfig {
+         font: Font::find(Some("Sans"), None, None)?,
+-
+-        image_mode: BackgroundMode::from_str("zoom"),
+-        image: Image::from_path(IMAGE_PATH).map_err(|_| format!("Cannot load {}", IMAGE_PATH))?,
+-
+-        btn_color_inactive: Color::rgb(39, 72, 105),
+-        btn_color_active: Color::rgb(59, 102, 135),
+-        btn_border_color: Color::rgb(29, 29, 29),
++        image: Image::from_path(IMAGE_PATH).map_err(|_| format!("Cannot load {IMAGE_PATH}"))?,
+     })
+ }
+
+-struct UiLayout {
+-    s_u: u32,
+-    s_i: i32,
+-    s_f: f32,
+-
+-    btn_size_u: u32,
+-    btn_size_i: i32,
+-    padding: i32,
+-    btn_inner_x: i32,
+-    btn_inner_y: i32,
+-    btn_inner_w: u32,
+-    btn_inner_h: u32,
+-    btn_text_offset_y: i32,
+-    item_height_u: u32,
+-    item_height_i: i32,
+-    menu_width_u: u32,
+-    menu_width_i: i32,
+-}
+-
+-fn build_ui_layout(scale: f64) -> UiLayout {
+-    let s_u = scale as u32;
+-    let s_i = scale as i32;
+-    let s_f = scale as f32;
+-
+-    let btn_size_u = 28 * s_u;
+-    let btn_size_i = 28 * s_i;
+-    UiLayout {
+-        s_u,
+-        s_i,
+-        s_f,
+-
+-        btn_size_u,
+-        btn_size_i,
+-        padding: 10 * s_i,
+-        btn_inner_x: 2 * s_i,
+-        btn_inner_y: 2 * s_i,
+-        btn_inner_w: (btn_size_i - 4 * s_i) as u32,
+-        btn_inner_h: (btn_size_i - 4 * s_i) as u32,
+-        btn_text_offset_y: 6 * s_i,
+-        item_height_u: 28 * s_u,
+-        item_height_i: 28 * s_i,
+-        menu_width_u: 150 * s_u,
+-        menu_width_i: 150 * s_i,
+-    }
+-}
+-
+-struct UiState {
+-    item: i32,
+-    username: String,
+-    password: String,
+-    failure: bool,
+-    keymap_dropdown_open: bool,
+-    power_dropdown_open: bool,
+-    keymap_state: keymap::KeymapState,
+-    keymap_options: Vec<String>,
+-    power_options: Vec<&'static str>,
+-    mouse_x: i32,
+-    mouse_y: i32,
+-    mouse_left: bool,
+-}
+-
+ type Surface = softbuffer::Surface<OwnedDisplayHandle, Box<dyn Window + 'static>>;
+
+ // General surface
+@@ -292,7 +162,7 @@ struct App<'a> {
+     launcher_args: &'a [String],
+     context: &'a softbuffer::Context<OwnedDisplayHandle>,
+     ui_config: UiConfig,
+-    ui_state: UiState,
++    ui_state: screen::State,
+     scaled_image: Image,
+     window: OnceCell<Surface>,
+     output: &'a mut Option<(Command, String)>,
+@@ -308,8 +178,8 @@ impl ApplicationHandler for App<'_> {
+         let mut surface = softbuffer::Surface::new(&self.context, window).unwrap();
+         surface
+             .configure(
+-                NonZero::new(surface.window().outer_size().width).unwrap(),
+-                NonZero::new(surface.window().outer_size().height).unwrap(),
++                NonZero::new(surface.window().surface_size().width).unwrap(),
++                NonZero::new(surface.window().surface_size().height).unwrap(),
+                 softbuffer::AlphaMode::Ignored,
+             )
+             .unwrap();
+@@ -325,47 +195,55 @@ impl ApplicationHandler for App<'_> {
+         match event {
+             WindowEvent::CloseRequested => event_loop.exit(),
+             WindowEvent::SurfaceResized(size) => {
+-                self.window
+-                    .get_mut()
+-                    .unwrap()
+-                    .resize(
+-                        NonZero::new(size.width).unwrap(),
+-                        NonZero::new(size.height).unwrap(),
+-                    )
+-                    .unwrap();
+-                self.window.get().unwrap().window().request_redraw();
++                let (Some(width), Some(height)) =
++                    (NonZero::new(size.width), NonZero::new(size.height))
++                else {
++                    return;
++                };
++                if let Some(surface) = self.window.get_mut() {
++                    surface.resize(width, height).unwrap();
++                    surface.window().request_redraw();
++                }
+             }
+             WindowEvent::RedrawRequested => {
+-                let window = self.window.get_mut().unwrap();
+-                let ui_layout = build_ui_layout(window.window().scale_factor());
+-                let mut buffer = window.next_buffer().unwrap();
+-
+-                handle_redraw(
+-                    &self.ui_config,
+-                    ui_layout,
+-                    &mut OrbBuffer::from_buffer(&mut buffer),
+-                    &mut self.scaled_image,
+-                    &self.ui_state,
+-                );
+-
++                let Some(surface) = self.window.get_mut() else {
++                    return;
++                };
++                let scale = surface.window().scale_factor();
++                let mut buffer = surface.next_buffer().unwrap();
++                let mut painter = OrbBuffer::from_buffer(&mut buffer);
++                let layout = screen::Layout::new(painter.width(), painter.height(), scale);
++                draw_background(&self.ui_config.image, &mut self.scaled_image, &mut painter);
++                screen::draw(&mut painter, &self.ui_config.font, &layout, &self.ui_state);
+                 buffer.present().unwrap();
+             }
+             event => {
+-                let window = self.window.get_mut().unwrap();
+-                let ui_layout = build_ui_layout(window.window().scale_factor());
+-                match handle_event(
+-                    self.launcher_cmd,
+-                    self.launcher_args,
+-                    ui_layout,
+-                    &**window.window(),
+-                    &mut self.ui_state,
+-                    event,
+-                ) {
+-                    ControlFlow::Break(res) => {
+-                        *self.output = res;
+-                        event_loop.exit();
++                let Some(surface) = self.window.get() else {
++                    return;
++                };
++                let window = surface.window();
++                let size = window.surface_size();
++                let layout = screen::Layout::new(size.width, size.height, window.scale_factor());
++                match self.ui_state.handle(&layout, event) {
++                    screen::Action::SignIn => {
++                        let command = login_command(
++                            &self.ui_state.username,
++                            &self.ui_state.password,
++                            self.launcher_cmd,
++                            self.launcher_args,
++                            &self.ui_state.keymap.active,
++                        );
++                        self.ui_state.password.clear();
++                        if command.is_some() {
++                            *self.output = command;
++                            event_loop.exit();
++                        } else {
++                            self.ui_state.rejected();
++                            window.request_redraw();
++                        }
+                     }
+-                    ControlFlow::Continue(()) => {}
++                    screen::Action::Redraw => window.request_redraw(),
++                    screen::Action::None => (),
+                 }
+             }
+         }
+@@ -375,31 +253,17 @@ impl ApplicationHandler for App<'_> {
+ fn login_window(
+     launcher_cmd: &str,
+     launcher_args: &[String],
++    active_layout: &str,
+     event_loop: &mut EventLoop,
+     context: &softbuffer::Context<OwnedDisplayHandle>,
+ ) -> Result<Option<(Command, String)>, Box<dyn Error>> {
+     let ui_config = build_ui_config()?;
+
+-    let (item, username) = match *normal_usernames() {
+-        [ref username] => (1, username.clone()),
+-        _ => (0, String::new()),
+-    };
+-    let keymap_state = crate::keymap::KeymapState::new();
+-    let keymap_options = keymap_state.list.clone();
+-    let ui_state = UiState {
+-        item,
+-        username,
+-        password: String::new(),
+-        failure: false,
+-        keymap_dropdown_open: false,
+-        power_dropdown_open: false,
+-        keymap_state,
+-        keymap_options,
+-        power_options: vec!["Restart", "Shutdown"],
+-        mouse_x: 0,
+-        mouse_y: 0,
+-        mouse_left: false,
++    let username = match normal_usernames().as_slice() {
++        [username] => username.clone(),
++        _ => String::new(),
+     };
++    let ui_state = screen::State::new(username, active_layout);
+     let scaled_image = ui_config.image.clone();
+
+     let mut output = None;
+@@ -419,605 +283,54 @@ fn login_window(
+     Ok(output)
+ }
+
+-fn handle_redraw(
+-    ui_config: &UiConfig,
+-    ui_layout: UiLayout,
+-    window: &mut OrbBuffer<'_>,
+-    scaled_image: &mut Image,
+-    ui_state: &UiState,
+-) {
+-    let UiConfig {
+-        ref font,
+-        image_mode,
+-        ref image,
+-        btn_color_inactive,
+-        btn_color_active,
+-        btn_border_color,
+-        ..
+-    } = *ui_config;
+-
+-    let UiLayout {
+-        s_u,
+-        s_i,
+-        s_f,
+-        btn_size_u,
+-        btn_size_i,
+-        padding,
+-        btn_inner_x,
+-        btn_inner_y,
+-        btn_inner_w,
+-        btn_inner_h,
+-        btn_text_offset_y,
+-        item_height_u,
+-        item_height_i,
+-        menu_width_u,
+-        menu_width_i,
+-        ..
+-    } = ui_layout;
+-
+-    let UiState {
+-        item,
+-        ref username,
+-        ref password,
+-        failure,
+-        keymap_dropdown_open,
+-        power_dropdown_open,
+-        ref keymap_state,
+-        ref keymap_options,
+-        ref power_options,
+-        mouse_x,
+-        mouse_y,
+-        ..
+-    } = *ui_state;
+-
++fn draw_background(image: &Image, scaled: &mut Image, window: &mut OrbBuffer<'_>) {
+     let (w, h) = (window.width(), window.height());
+-
+-    let (width, height) = find_scale(&image, image_mode, w, h);
+-
+-    if width == scaled_image.width() && height == scaled_image.height() {
+-        // Do not resize scaled image
+-    } else if width == image.width() && height == image.height() {
+-        *scaled_image = image.clone();
+-    } else {
+-        *scaled_image = image.resize(width, height, orbclient::image::ResizeType::Lanczos3);
+-    }
+-
+-    let (crop_x, crop_w) = if width > w {
+-        ((width - w) / 2, w)
+-    } else {
+-        (0, width)
+-    };
+-
+-    let (crop_y, crop_h) = if height > h {
+-        ((height - h) / 2, h)
+-    } else {
+-        (0, height)
+-    };
+-
+-    window.set(Color::rgb(0, 0, 0));
+-
+-    let x = (w as i32 - crop_w as i32) / 2;
+-    let y = (h as i32 - crop_h as i32) / 2;
+-    scaled_image
+-        .roi(&Rect::new(crop_x as i32, crop_y as i32, crop_w, crop_h))
+-        .draw(window, x, y);
+-
+-    let x = (window.width() as i32 - 216 * s_i) / 2;
+-    let y = (window.height() as i32 - 164 * s_i) / 2;
+-    window.rect(x, y, 216 * s_u, 164 * s_u, Color::rgba(0, 0, 0, 128));
+-
+-    font.render("Username:", 16.0 * s_f).draw(
+-        window,
+-        x + 8 * s_i,
+-        y + 8 * s_i,
+-        Color::rgb(255, 255, 255),
+-    );
+-    font.render("Password:", 16.0 * s_f).draw(
+-        window,
+-        x + 8 * s_i,
+-        y + 68 * s_i,
+-        Color::rgb(255, 255, 255),
+-    );
+-
+-    let active = if failure {
+-        Color::rgb(255, 0, 0)
+-    } else {
+-        Color::rgb(255, 255, 255)
+-    };
+-    let inactive = if failure {
+-        Color::rgb(128, 0, 0)
+-    } else {
+-        Color::rgb(29, 29, 29)
+-    };
+-
+-    let x = (window.width() as i32 - 200 * s_i) / 2;
+-    let mut y = (window.height() as i32 - 148 * s_i) / 2;
+-
+-    y += 24 * s_i;
+-
+-    // --- Username Box ---
+-    {
+-        window.rect(
+-            x,
+-            y,
+-            200 * s_u,
+-            28 * s_u,
+-            if item == 0 { active } else { inactive },
+-        );
+-        window.rect(
+-            x + 2 * s_i,
+-            y + 2 * s_i,
+-            196 * s_u,
+-            24 * s_u,
+-            Color::rgb(40, 40, 40),
+-        );
+-        let mut string = username.to_string();
+-        if item == 0 {
+-            string.push('|');
+-        }
+-        font.render(&string, 16.0 * s_f).draw(
+-            window,
+-            x + 6 * s_i,
+-            y + 6 * s_i,
+-            Color::rgb(255, 255, 255),
+-        );
+-    }
+-
+-    y += 60 * s_i;
+-
+-    // --- Password Box ---
+-    {
+-        window.rect(
+-            x,
+-            y,
+-            200 * s_u,
+-            28 * s_u,
+-            if item == 1 { active } else { inactive },
+-        );
+-        window.rect(
+-            x + 2 * s_i,
+-            y + 2 * s_i,
+-            196 * s_u,
+-            24 * s_u,
+-            Color::rgb(40, 40, 40),
+-        );
+-        let mut string = String::new();
+-        for _c in password.chars() {
+-            string.push('•');
+-        }
+-        if item == 1 {
+-            string.push('|');
+-        }
+-        font.render(&string, 16.0 * s_f).draw(
+-            window,
+-            x + 6 * s_i,
+-            y + 6 * s_i,
+-            Color::rgb(255, 255, 255),
+-        );
+-    }
+-
+-    y += 36 * s_i;
+-
+-    // --- Login Button ---
+-    {
+-        window.rect(x, y, 200 * s_u, 28 * s_u, Color::rgb(29, 29, 29));
+-        window.rect(
+-            x + 2 * s_i,
+-            y + 2 * s_i,
+-            196 * s_u,
+-            24 * s_u,
+-            Color::rgb(39, 72, 105),
+-        );
+-        let text = font.render(&"Login", 16.0 * s_f);
+-        text.draw(
+-            window,
+-            x + (200 * s_i - text.width() as i32) / 2,
+-            y + 6 * s_i,
+-            Color::rgb(255, 255, 255),
+-        );
+-    }
+-
+-    // --- Buttons and Menus ---
+-    {
+-        let power_btn_y = window.height() as i32 - btn_size_i - padding;
+-        let power_btn_x = window.width() as i32 - btn_size_i - padding;
+-        let keymap_btn_y = power_btn_y;
+-        let keymap_btn_x = power_btn_x - btn_size_i - padding;
+-
+-        let keymap_hover = mouse_x >= keymap_btn_x
+-            && mouse_x < keymap_btn_x + btn_size_i
+-            && mouse_y >= keymap_btn_y
+-            && mouse_y < keymap_btn_y + btn_size_i;
+-        let power_hover = mouse_x >= power_btn_x
+-            && mouse_x < power_btn_x + btn_size_i
+-            && mouse_y >= power_btn_y
+-            && mouse_y < power_btn_y + btn_size_i;
+-
+-        let keymap_color = if keymap_hover || keymap_dropdown_open {
+-            btn_color_active
+-        } else {
+-            btn_color_inactive
+-        };
+-        let power_color = if power_hover || power_dropdown_open {
+-            btn_color_active
+-        } else {
+-            btn_color_inactive
+-        };
+-
+-        {
+-            window.rect(
+-                keymap_btn_x,
+-                keymap_btn_y,
+-                btn_size_u,
+-                btn_size_u,
+-                btn_border_color,
+-            );
+-            window.rect(
+-                keymap_btn_x + btn_inner_x,
+-                keymap_btn_y + btn_inner_y,
+-                btn_inner_w,
+-                btn_inner_h,
+-                keymap_color,
+-            );
+-            let text_k = font.render("K", 16.0 * s_f);
+-            text_k.draw(
+-                window,
+-                keymap_btn_x + (btn_size_i - text_k.width() as i32) / 2,
+-                keymap_btn_y + btn_text_offset_y,
+-                Color::rgb(255, 255, 255),
+-            );
+-        }
+-        {
+-            window.rect(
+-                power_btn_x,
+-                power_btn_y,
+-                btn_size_u,
+-                btn_size_u,
+-                btn_border_color,
+-            );
+-            window.rect(
+-                power_btn_x + btn_inner_x,
+-                power_btn_y + btn_inner_y,
+-                btn_inner_w,
+-                btn_inner_h,
+-                power_color,
+-            );
+-            let text_p = font.render("P", 16.0 * s_f);
+-            text_p.draw(
+-                window,
+-                power_btn_x + (btn_size_i - text_p.width() as i32) / 2,
+-                power_btn_y + btn_text_offset_y,
+-                Color::rgb(255, 255, 255),
+-            );
+-        }
+-        if keymap_dropdown_open {
+-            let menu_height_u = item_height_u * keymap_options.len() as u32;
+-            let menu_x = keymap_btn_x - (menu_width_i - btn_size_i); // Align right
+-            let menu_y = keymap_btn_y - menu_height_u as i32; // Opens upwards
+-
+-            window.rect(
+-                menu_x,
+-                menu_y,
+-                menu_width_u,
+-                menu_height_u,
+-                btn_border_color,
+-            );
+-
+-            for (i, option) in keymap_options.iter().enumerate() {
+-                let item_y = menu_y + (i as i32 * item_height_i);
+-                let item_hover = mouse_x >= menu_x
+-                    && mouse_x < menu_x + menu_width_i
+-                    && mouse_y >= item_y
+-                    && mouse_y < item_y + item_height_i;
+-                let item_color = if item_hover || option == &keymap_state.active {
+-                    btn_color_active
+-                } else {
+-                    btn_color_inactive
+-                };
+-                window.rect(
+-                    menu_x + btn_inner_x,
+-                    item_y + btn_inner_y,
+-                    (menu_width_i - 4 * s_i) as u32,
+-                    (item_height_i - 4 * s_i) as u32,
+-                    item_color,
+-                );
+-                font.render(option, 16.0 * s_f).draw(
+-                    window,
+-                    menu_x + 6 * s_i,
+-                    item_y + 6 * s_i,
+-                    Color::rgb(255, 255, 255),
+-                );
+-            }
+-        }
+-
+-        if power_dropdown_open {
+-            let menu_height_u = item_height_u * power_options.len() as u32;
+-            let menu_x = power_btn_x - (menu_width_i - btn_size_i); // Align right
+-            let menu_y = power_btn_y - menu_height_u as i32; // Opens upwards
+-
+-            window.rect(
+-                menu_x,
+-                menu_y,
+-                menu_width_u,
+-                menu_height_u,
+-                btn_border_color,
+-            );
+-
+-            for (i, option) in power_options.iter().enumerate() {
+-                let item_y = menu_y + (i as i32 * item_height_i);
+-                let item_hover = mouse_x >= menu_x
+-                    && mouse_x < menu_x + menu_width_i
+-                    && mouse_y >= item_y
+-                    && mouse_y < item_y + item_height_i;
+-                let item_color = if item_hover {
+-                    btn_color_active
+-                } else {
+-                    btn_color_inactive
+-                };
+-                window.rect(
+-                    menu_x + btn_inner_x,
+-                    item_y + btn_inner_y,
+-                    (menu_width_i - 4 * s_i) as u32,
+-                    (item_height_i - 4 * s_i) as u32,
+-                    item_color,
+-                );
+-                font.render(option, 16.0 * s_f).draw(
+-                    window,
+-                    menu_x + 6 * s_i,
+-                    item_y + 6 * s_i,
+-                    Color::rgb(255, 255, 255),
+-                );
+-            }
+-        }
++    let scale =
++        (f64::from(w) / f64::from(image.width())).max(f64::from(h) / f64::from(image.height()));
++    let width = ((f64::from(image.width()) * scale).ceil() as u32).max(w);
++    let height = ((f64::from(image.height()) * scale).ceil() as u32).max(h);
++    if (width, height) != (scaled.width(), scaled.height()) {
++        *scaled = image.resize(width, height, orbclient::image::ResizeType::Lanczos3);
+     }
+-
+-    window.sync();
++    scaled
++        .roi(&Rect::new(
++            ((width - w) / 2) as i32,
++            ((height - h) / 2) as i32,
++            w,
++            h,
++        ))
++        .draw(window, 0, 0);
+ }
+
+-fn handle_event(
+-    launcher_cmd: &str,
+-    launcher_args: &[String],
+-    ui_layout: UiLayout,
+-    window: &dyn Window,
+-    ui_state: &mut UiState,
+-    event: WindowEvent,
+-) -> ControlFlow<Option<(Command, String)>> {
+-    let UiLayout {
+-        s_i,
+-        btn_size_i,
+-        padding,
+-        item_height_i,
+-        menu_width_i,
+-        ..
+-    } = ui_layout;
+-
+-    let UiState {
+-        item,
+-        username,
+-        password,
+-        failure,
+-        keymap_dropdown_open,
+-        power_dropdown_open,
+-        keymap_state,
+-        keymap_options,
+-        power_options,
+-        mouse_x,
+-        mouse_y,
+-        mouse_left,
+-    } = ui_state;
+-
+-    match event {
+-        WindowEvent::KeyboardInput {
+-            device_id: _,
+-            event,
+-            is_synthetic: _,
+-        } => {
+-            if !event.state.is_pressed() {
+-                return ControlFlow::Continue(());
+-            }
+-            if let Key::Character(text) = event.logical_key {
+-                if *item == 0 {
+-                    username.push_str(&*text);
+-                } else if *item == 1 {
+-                    password.push_str(&*text);
+-                }
+-
+-                window.request_redraw();
+-            } else {
+-                if *keymap_dropdown_open || *power_dropdown_open {
+-                    match event.physical_key {
+-                        PhysicalKey::Code(KeyCode::Enter)
+-                        | PhysicalKey::Code(KeyCode::Escape)
+-                        | PhysicalKey::Code(KeyCode::Tab) => {
+-                            *keymap_dropdown_open = false;
+-                            *power_dropdown_open = false;
+-                            window.request_redraw();
+-                        }
+-                        _ => (),
+-                    }
+-                }
+-
+-                match event.physical_key {
+-                    PhysicalKey::Code(KeyCode::Backspace) => {
+-                        if *item == 0 {
+-                            username.pop();
+-                        } else if *item == 1 {
+-                            password.pop();
+-                        }
+-
+-                        window.request_redraw();
+-                    }
+-                    PhysicalKey::Code(KeyCode::Enter) => {
+-                        if *item == 0 {
+-                            *item = 1;
+-                        } else if *item == 1 {
+-                            if let Some(command) =
+-                                login_command(&*username, &*password, launcher_cmd, launcher_args)
+-                            {
+-                                return ControlFlow::Break(Some(command));
+-                            } else {
+-                                *item = 0;
+-                                password.clear();
+-                                *failure = true
+-                            }
+-                        }
+-
+-                        window.request_redraw();
+-                    }
+-                    PhysicalKey::Code(KeyCode::Escape) => {
+-                        *item = 0;
+-                        username.clear();
+-                        password.clear();
+-                        *failure = false;
+-
+-                        window.request_redraw();
+-                    }
+-                    PhysicalKey::Code(KeyCode::Tab) => {
+-                        if *item == 0 {
+-                            *item = 1;
+-                        } else if *item == 1 {
+-                            *item = 0;
+-                        }
+-
+-                        window.request_redraw();
+-                    }
+-                    _ => {}
+-                }
+-            }
++#[cfg(target_os = "redox")]
++fn setup_before_login() -> io::Result<String> {
++    const SETUP: &str = "/usr/bin/could-setup";
++    let pending = std::path::Path::new("/etc/could-setup-pending");
++    let live = std::fs::read_to_string("/scheme/sys/env").is_ok_and(|env| {
++        env.lines().any(|line| {
++            line.strip_prefix("DISK_LIVE_SIZE=")
++                .and_then(|size| usize::from_str_radix(size, 16).ok())
++                .is_some_and(|size| size > 0)
++        })
++    });
++    if pending.is_file() || (live && std::path::Path::new(SETUP).is_file()) {
++        match Command::new(SETUP).status() {
++            Ok(status) if status.success() => (),
++            Ok(status) => log::error!("Could Setup exited with {status}"),
++            Err(err) => log::error!("Could Setup failed to start: {err}"),
+         }
+-        WindowEvent::PointerMoved {
+-            device_id: _,
+-            position,
+-            primary: true,
+-            source: _,
+-        } => {
+-            *mouse_x = position.x as i32;
+-            *mouse_y = position.y as i32;
+-
+-            window.request_redraw();
++        if pending.is_file() {
++            return Err(io::Error::other("First boot has not been completed"));
+         }
+-        WindowEvent::PointerButton {
+-            device_id: _,
+-            state,
+-            position: _, // FIXME (0,0) on orbital
+-            primary: true,
+-            button: ButtonSource::Mouse(MouseButton::Left),
+-            is_macos_activation_click: _,
+-        } => {
+-            if !state.is_pressed() && *mouse_left {
+-                let power_btn_y = window.outer_size().height as i32 - btn_size_i - padding;
+-                let power_btn_x = window.outer_size().width as i32 - btn_size_i - padding;
+-                let keymap_btn_y = power_btn_y;
+-                let keymap_btn_x = power_btn_x - btn_size_i - padding;
+-
+-                let trigger_redraw = || {
+-                    window.request_redraw();
+-                };
+-
+-                if *keymap_dropdown_open {
+-                    let menu_height_i = item_height_i * keymap_options.len() as i32;
+-                    let menu_x = keymap_btn_x - (menu_width_i - btn_size_i); // Align right
+-                    let menu_y = keymap_btn_y - menu_height_i;
+-
+-                    if *mouse_x >= menu_x
+-                        && *mouse_x < menu_x + menu_width_i
+-                        && *mouse_y >= menu_y
+-                        && *mouse_y < menu_y + menu_height_i
+-                    {
+-                        let item_index = (*mouse_y - menu_y) / item_height_i;
+-                        if let Some(option) = keymap_options.get(item_index as usize) {
+-                            keymap_state.set_active(option);
+-                        }
+-                        *keymap_dropdown_open = false;
+-                        trigger_redraw();
+-                        return ControlFlow::Continue(());
+-                    }
+-                }
+-
+-                if *power_dropdown_open {
+-                    let menu_height_i = item_height_i * power_options.len() as i32;
+-                    let menu_x = power_btn_x - (menu_width_i - btn_size_i); // Align right
+-                    let menu_y = power_btn_y - menu_height_i;
+-
+-                    if *mouse_x >= menu_x
+-                        && *mouse_x < menu_x + menu_width_i
+-                        && *mouse_y >= menu_y
+-                        && *mouse_y < menu_y + menu_height_i
+-                    {
+-                        let item_index = (*mouse_y - menu_y) / item_height_i;
+-                        if let Some(option) = power_options.get(item_index as usize) {
+-                            if *option == "Shutdown" {
+-                                Command::new("shutdown").spawn().ok();
+-                            } else if *option == "Restart" {
+-                                Command::new("shutdown").arg("-r").spawn().ok();
+-                            }
+-                        }
+-                        *power_dropdown_open = false;
+-                        trigger_redraw();
+-                        return ControlFlow::Continue(());
+-                    }
+-                }
+-
+-                if *mouse_x >= keymap_btn_x
+-                    && *mouse_x < keymap_btn_x + btn_size_i
+-                    && *mouse_y >= keymap_btn_y
+-                    && *mouse_y < keymap_btn_y + btn_size_i
+-                {
+-                    *keymap_dropdown_open = !*keymap_dropdown_open;
+-                    *power_dropdown_open = false;
+-                    trigger_redraw();
+-                    return ControlFlow::Continue(());
+-                } else if *mouse_x >= power_btn_x
+-                    && *mouse_x < power_btn_x + btn_size_i
+-                    && *mouse_y >= power_btn_y
+-                    && *mouse_y < power_btn_y + btn_size_i
+-                {
+-                    *power_dropdown_open = !*power_dropdown_open;
+-                    *keymap_dropdown_open = false;
+-                    trigger_redraw();
+-                    return ControlFlow::Continue(());
+-                } else {
+-                    let x = (window.outer_size().width as i32 - 216 * s_i) / 2;
+-                    let y = (window.outer_size().height as i32 - 164 * s_i) / 2;
+-
+-                    if *mouse_x >= x
+-                        && *mouse_x < x + 216 * s_i
+-                        && *mouse_y >= y
+-                        && *mouse_y < y + 164 * s_i
+-                    {
+-                        if *mouse_y < y + 64 * s_i {
+-                            *item = 0;
+-                        } else if *mouse_y < y + 128 * s_i {
+-                            *item = 1;
+-                        } else {
+-                            if let Some(command) =
+-                                login_command(&*username, &*password, launcher_cmd, launcher_args)
+-                            {
+-                                return ControlFlow::Break(Some(command));
+-                            } else {
+-                                *item = 0;
+-                                password.clear();
+-                                *failure = true
+-                            }
+-                        }
+-                        trigger_redraw();
+-                        return ControlFlow::Continue(());
+-                    }
+-                }
+-
+-                if *keymap_dropdown_open || *power_dropdown_open {
+-                    *keymap_dropdown_open = false;
+-                    *power_dropdown_open = false;
+-                    trigger_redraw();
+-                    return ControlFlow::Continue(());
+-                }
+-            }
+-            *mouse_left = state.is_pressed();
++    }
++    let mut keymap = keymap::KeymapState::new("us");
++    if let Ok(saved) = std::fs::read_to_string("/etc/could-keymap") {
++        let layout = saved.trim();
++        if could_keymap::encode(layout).is_some() {
++            keymap.set_active(layout);
+         }
+-        _ => (),
+     }
+-
+-    ControlFlow::Continue(())
++    Ok(keymap.active)
+ }
+
+ fn main() -> io::Result<()> {
+@@ -1040,12 +353,40 @@ fn main() -> io::Result<()> {
+     ))?;
+     let launcher_args: Vec<String> = args.collect();
+
++    #[cfg(target_os = "redox")]
++    let mut active_layout = setup_before_login()?;
++    #[cfg(not(target_os = "redox"))]
++    let mut active_layout = "us".to_string();
+     let mut event_loop = EventLoop::new().unwrap();
+     let context = softbuffer::Context::new(event_loop.owned_display_handle()).unwrap();
+
+     loop {
+-        match login_window(&launcher_cmd, &launcher_args, &mut event_loop, &context) {
++        match login_window(
++            &launcher_cmd,
++            &launcher_args,
++            &active_layout,
++            &mut event_loop,
++            &context,
++        ) {
+             Ok(Some((mut command, username))) => {
++                if let Some((_, Some(layout))) = command
++                    .get_envs()
++                    .find(|(key, _)| *key == could_keymap::LAYOUT_ENV)
++                {
++                    active_layout = layout.to_string_lossy().into_owned();
++                }
++                #[cfg(target_os = "redox")]
++                let channel = if matches!(launcher_cmd.as_str(), "launcher" | "/usr/bin/launcher") {
++                    match session_keymap::prepare(&mut command) {
++                        Ok(pair) => Some(pair),
++                        Err(err) => {
++                            log::warn!("keyboard layout channel unavailable: {err}");
++                            None
++                        }
++                    }
++                } else {
++                    None
++                };
+                 #[cfg(target_os = "redox")]
+                 let before_ns_fd = {
+                     let Ok(before_ns_fd) =
+@@ -1060,13 +401,7 @@ fn main() -> io::Result<()> {
+                     );
+                     before_ns_fd
+                 };
+-                match command.spawn() {
+-                    Ok(mut child) => match child.wait() {
+-                        Ok(_) => (),
+-                        Err(err) => error!("failed to wait for '{}': {}", launcher_cmd, err),
+-                    },
+-                    Err(err) => error!("failed to execute '{}': {}", launcher_cmd, err),
+-                }
++                let child = command.spawn();
+                 #[cfg(target_os = "redox")]
+                 {
+                     let _ = libredox::call::fcntl(before_ns_fd.raw(), syscall::F_SETFD, 0);
+@@ -1075,6 +410,28 @@ fn main() -> io::Result<()> {
+                             .expect("failed to restore namespace"),
+                     );
+                 }
++                #[cfg(target_os = "redox")]
++                let server = channel.map(|(server, launcher)| {
++                    drop(launcher);
++                    server
++                });
++                match child {
++                    Ok(mut child) => {
++                        #[cfg(target_os = "redox")]
++                        let status = match server {
++                            Some(server) => {
++                                session_keymap::wait(&mut child, server, &mut active_layout)
++                            }
++                            None => child.wait(),
++                        };
++                        #[cfg(not(target_os = "redox"))]
++                        let status = child.wait();
++                        if let Err(err) = status {
++                            error!("failed to wait for '{}': {}", launcher_cmd, err);
++                        }
++                    }
++                    Err(err) => error!("failed to execute '{}': {}", launcher_cmd, err),
++                }
+             }
+             Ok(None) => info!("login completed without a command"),
+             Err(e) => error!("{}", e),
+diff --git a/orbutils/src/orblogin/screen.rs b/orbutils/src/orblogin/screen.rs
+new file mode 100644
+index 0000000..28eaed6
+--- /dev/null
++++ b/orbutils/src/orblogin/screen.rs
+@@ -0,0 +1,690 @@
++use orbclient::{Color, Renderer};
++use orbfont::Font;
++use std::process::Command;
++use winit::event::{ButtonSource, MouseButton, WindowEvent};
++use winit::keyboard::{Key, KeyCode, PhysicalKey};
++
++use crate::{could_keymap::KEYMAPS, keymap::KeymapState};
++
++const PAPER: Color = Color::rgb(249, 250, 245);
++const WHITE: Color = Color::rgb(255, 255, 252);
++const INK: Color = Color::rgb(23, 49, 47);
++const MUTED: Color = Color::rgb(78, 104, 99);
++const LEAF: Color = Color::rgb(15, 91, 80);
++const LEAF_HOVER: Color = Color::rgb(11, 72, 64);
++const MINT: Color = Color::rgb(220, 239, 229);
++const BORDER: Color = Color::rgb(196, 210, 199);
++const ALERT: Color = Color::rgb(155, 56, 41);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Target {
++    Account,
++    Password,
++    SignIn,
++    Keyboard,
++    Power,
++    Row(usize),
++}
++
++const TAB_ORDER: [Target; 5] = [
++    Target::Account,
++    Target::Password,
++    Target::SignIn,
++    Target::Keyboard,
++    Target::Power,
++];
++const POWER_ACTIONS: [&str; 2] = ["Restart", "Shut down"];
++
++#[derive(Clone, Copy)]
++struct Area(i32, i32, i32, i32);
++
++impl Area {
++    fn contains(self, (x, y): (i32, i32)) -> bool {
++        x >= self.0 && x < self.0 + self.2 && y >= self.1 && y < self.1 + self.3
++    }
++
++    fn inset(self, n: i32) -> Self {
++        Self(self.0 + n, self.1 + n, self.2 - 2 * n, self.3 - 2 * n)
++    }
++
++    fn rounded(self, g: &mut impl Renderer, radius: i32, color: Color) {
++        let radius = radius.min((self.2.min(self.3) - 3) / 2);
++        if radius > 0 {
++            g.rounded_rect(
++                self.0,
++                self.1,
++                self.2 as u32,
++                self.3 as u32,
++                radius as u32,
++                true,
++                color,
++            );
++        } else if self.2 > 0 && self.3 > 0 {
++            g.rect(self.0, self.1, self.2 as u32, self.3 as u32, color);
++        }
++    }
++}
++
++pub(crate) struct Layout {
++    scale: f64,
++    card: Area,
++    account: Area,
++    password: Area,
++    signin: Area,
++    keyboard: Area,
++    power: Area,
++    brand: Area,
++}
++
++impl Layout {
++    pub(crate) fn new(width: u32, height: u32, dpi: f64) -> Self {
++        let (w, h) = (width as i32, height as i32);
++        let scale = dpi
++            .clamp(1.0, 2.5)
++            .min(f64::from(w) / 470.0)
++            .min(f64::from(h) / 565.0);
++        let px = |n: i32| (f64::from(n) * scale).round() as i32;
++        let x = (w - px(414)) / 2;
++        let y = (h - px(420)) / 2;
++        let field = |dy, ht| Area(x + px(35), y + px(dy), px(344), px(ht));
++        Self {
++            scale,
++            card: Area(x, y, px(414), px(420)),
++            account: field(174, 44),
++            password: field(250, 44),
++            signin: field(341, 46),
++            keyboard: Area(w - px(250), h - px(60), px(124), px(42)),
++            power: Area(w - px(118), h - px(60), px(100), px(42)),
++            brand: Area(px(23), px(22), px(137), px(43)),
++        }
++    }
++
++    fn px(&self, n: i32) -> i32 {
++        (f64::from(n) * self.scale).round() as i32
++    }
++
++    fn area(&self, target: Target) -> Area {
++        match target {
++            Target::Account => self.account,
++            Target::Password => self.password,
++            Target::SignIn => self.signin,
++            Target::Keyboard => self.keyboard,
++            Target::Power => self.power,
++            Target::Row(_) => self.card,
++        }
++    }
++
++    fn menu(&self, target: Target, count: usize) -> Area {
++        let button = self.area(target);
++        let height = self.px(43 + 36 * count as i32);
++        let width = self.px(246);
++        Area(
++            button.0 + button.2 - width,
++            button.1 - height - self.px(8),
++            width,
++            height,
++        )
++    }
++
++    fn row(&self, menu: Area, index: usize) -> Area {
++        Area(
++            menu.0 + self.px(8),
++            menu.1 + self.px(34 + 36 * index as i32),
++            menu.2 - self.px(16),
++            self.px(34),
++        )
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Menu {
++    owner: Target,
++    selected: Option<usize>,
++}
++
++pub(crate) struct State {
++    pub(crate) username: String,
++    pub(crate) password: String,
++    pub(crate) failure: bool,
++    pub(crate) keymap: KeymapState,
++    focus: Target,
++    menu: Option<Menu>,
++    mouse: (i32, i32),
++    pressed: Option<Target>,
++    shift: bool,
++}
++
++pub(crate) enum Action {
++    None,
++    Redraw,
++    SignIn,
++}
++
++impl State {
++    pub(crate) fn new(username: String, active_layout: &str) -> Self {
++        Self {
++            focus: if username.is_empty() {
++                Target::Account
++            } else {
++                Target::Password
++            },
++            username,
++            password: String::new(),
++            failure: false,
++            keymap: KeymapState::new(active_layout),
++            menu: None,
++            mouse: (-1, -1),
++            pressed: None,
++            shift: false,
++        }
++    }
++
++    pub(crate) fn rejected(&mut self) {
++        self.focus = Target::Password;
++        self.failure = true;
++    }
++
++    fn count(&self, owner: Target) -> usize {
++        if owner == Target::Keyboard {
++            self.keymap.list.len()
++        } else {
++            POWER_ACTIONS.len()
++        }
++    }
++
++    fn hit(&self, layout: &Layout) -> Option<Target> {
++        if let Some(menu) = self.menu {
++            let count = self.count(menu.owner);
++            let area = layout.menu(menu.owner, count);
++            if area.contains(self.mouse) {
++                return (0..count)
++                    .find(|i| layout.row(area, *i).contains(self.mouse))
++                    .map(Target::Row);
++            }
++            return [Target::Keyboard, Target::Power]
++                .into_iter()
++                .find(|t| layout.area(*t).contains(self.mouse));
++        }
++        TAB_ORDER
++            .into_iter()
++            .find(|t| layout.area(*t).contains(self.mouse))
++    }
++
++    fn activate(&mut self, target: Target) -> Action {
++        match target {
++            Target::Account | Target::Password => self.focus = target,
++            Target::SignIn => return Action::SignIn,
++            Target::Keyboard | Target::Power => {
++                self.focus = target;
++                if self.menu.is_some_and(|menu| menu.owner == target) {
++                    self.menu = None;
++                } else {
++                    let selected = if target == Target::Keyboard {
++                        self.keymap
++                            .list
++                            .iter()
++                            .position(|name| *name == self.keymap.active)
++                    } else {
++                        // Opening Power must not select an action implicitly.
++                        None
++                    };
++                    self.menu = Some(Menu {
++                        owner: target,
++                        selected,
++                    });
++                }
++            }
++            Target::Row(index) => {
++                if let Some(menu) = self.menu.take() {
++                    if menu.owner == Target::Keyboard {
++                        if let Some(id) = self.keymap.list.get(index).cloned() {
++                            self.keymap.set_active(&id);
++                        }
++                    } else if let Some(action) = POWER_ACTIONS.get(index) {
++                        let mut cmd = Command::new("shutdown");
++                        if *action == "Restart" {
++                            cmd.arg("-r");
++                        }
++                        let _ = cmd.spawn();
++                    }
++                }
++            }
++        }
++        Action::Redraw
++    }
++
++    fn field(&mut self) -> Option<&mut String> {
++        match self.focus {
++            Target::Account => Some(&mut self.username),
++            Target::Password => Some(&mut self.password),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn handle(&mut self, layout: &Layout, event: WindowEvent) -> Action {
++        match event {
++            WindowEvent::ModifiersChanged(modifiers) => {
++                self.shift = modifiers.state().shift_key();
++            }
++            WindowEvent::Focused(false) => {
++                self.pressed = None;
++                self.shift = false;
++            }
++            WindowEvent::PointerMoved {
++                position,
++                primary: true,
++                ..
++            } => {
++                let old = self.hit(layout);
++                self.mouse = (position.x as i32, position.y as i32);
++                if old != self.hit(layout) {
++                    return Action::Redraw;
++                }
++            }
++            WindowEvent::PointerButton {
++                state,
++                primary: true,
++                button: ButtonSource::Mouse(MouseButton::Left),
++                ..
++            } => {
++                let hit = self.hit(layout);
++                if state.is_pressed() {
++                    self.pressed = hit;
++                } else if let Some(target) =
++                    self.pressed.take().filter(|target| Some(*target) == hit)
++                {
++                    return self.activate(target);
++                } else if hit.is_none() && self.menu.take().is_some() {
++                    return Action::Redraw;
++                }
++            }
++            WindowEvent::KeyboardInput {
++                event,
++                is_synthetic: false,
++                ..
++            } if event.state.is_pressed() => {
++                let code = event.physical_key;
++                if let Some(mut menu) = self.menu {
++                    let count = self.count(menu.owner);
++                    match code {
++                        PhysicalKey::Code(KeyCode::ArrowUp) if count > 0 => {
++                            menu.selected =
++                                Some(menu.selected.map_or(count - 1, |i| (i + count - 1) % count))
++                        }
++                        PhysicalKey::Code(KeyCode::ArrowDown) if count > 0 => {
++                            menu.selected = Some(menu.selected.map_or(0, |i| (i + 1) % count))
++                        }
++                        PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
++                            if !event.repeat =>
++                        {
++                            return menu
++                                .selected
++                                .map_or(Action::None, |i| self.activate(Target::Row(i)));
++                        }
++                        PhysicalKey::Code(KeyCode::Escape | KeyCode::Tab) => {
++                            self.menu = None;
++                            if code == PhysicalKey::Code(KeyCode::Tab) {
++                                self.tab();
++                            }
++                            return Action::Redraw;
++                        }
++                        _ => return Action::None,
++                    }
++                    self.menu = Some(menu);
++                    return Action::Redraw;
++                }
++
++                match code {
++                    PhysicalKey::Code(KeyCode::Tab) => self.tab(),
++                    PhysicalKey::Code(KeyCode::Escape) => {
++                        self.password.clear();
++                        self.failure = false;
++                        self.focus = Target::Account;
++                    }
++                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) if !event.repeat => {
++                        if self.focus == Target::Account {
++                            self.focus = Target::Password;
++                        } else if self.focus == Target::Password {
++                            return Action::SignIn;
++                        } else {
++                            return self.activate(self.focus);
++                        }
++                    }
++                    PhysicalKey::Code(KeyCode::Backspace) => {
++                        if let Some(field) = self.field() {
++                            field.pop();
++                            self.failure = false;
++                        }
++                    }
++                    _ => {
++                        if let Key::Character(text) = event.logical_key {
++                            if let Some(field) = self.field() {
++                                field.extend(text.chars().filter(|ch| !ch.is_control()));
++                                self.failure = false;
++                            }
++                        } else {
++                            return Action::None;
++                        }
++                    }
++                }
++                return Action::Redraw;
++            }
++            _ => (),
++        }
++        Action::None
++    }
++
++    fn tab(&mut self) {
++        let index = TAB_ORDER
++            .iter()
++            .position(|target| *target == self.focus)
++            .unwrap_or(0);
++        let step = if self.shift { TAB_ORDER.len() - 1 } else { 1 };
++        self.focus = TAB_ORDER[(index + step) % TAB_ORDER.len()];
++    }
++}
++
++fn label(
++    g: &mut impl Renderer,
++    font: &Font,
++    l: &Layout,
++    text: &str,
++    area: Area,
++    size: f32,
++    color: Color,
++    center: bool,
++) {
++    let text = font.render(text, size * l.scale as f32);
++    let x = if center {
++        area.0 + (area.2 - text.width() as i32) / 2
++    } else {
++        area.0
++    };
++    text.draw(g, x, area.1 + (area.3 - text.height() as i32) / 2, color);
++}
++
++fn keymap_label(raw: &str) -> (&str, &str) {
++    KEYMAPS
++        .iter()
++        .find(|entry| entry.0 == raw)
++        .map(|entry| (entry.1, entry.2))
++        .unwrap_or((raw, raw))
++}
++
++pub(crate) fn draw(g: &mut impl Renderer, font: &Font, l: &Layout, state: &State) {
++    let p = |n| l.px(n);
++    let hovered = state.hit(l);
++    let Area(bx, by, _, _) = l.brand;
++    l.brand.rounded(g, p(14), PAPER);
++    Area(bx + p(7), by + p(7), p(29), p(29)).rounded(g, p(9), LEAF);
++    for dy in [0, 3] {
++        g.lines(
++            &[
++                [bx + p(13), by + p(24 + dy)],
++                [bx + p(19), by + p(17 + dy)],
++                [bx + p(24), by + p(21 + dy)],
++                [bx + p(29), by + p(15 + dy)],
++            ],
++            WHITE,
++        );
++    }
++    label(
++        g,
++        font,
++        l,
++        "Could OS",
++        Area(bx + p(46), by, p(82), p(43)),
++        17.5,
++        INK,
++        false,
++    );
++
++    let Area(x, y, w, h) = l.card;
++    for (spread, down, alpha) in [(16, 14, 14), (9, 9, 18), (3, 4, 24)] {
++        Area(x - p(spread), y + p(down), w + p(2 * spread), h).rounded(
++            g,
++            p(30 + spread),
++            Color::rgba(10, 45, 46, alpha),
++        );
++    }
++    l.card.rounded(g, p(28), WHITE);
++    l.card.inset(p(1).max(1)).rounded(g, p(27), PAPER);
++
++    let cx = x + w / 2;
++    let cy = y + p(59);
++    g.circle(cx, cy, -p(30).max(1), MINT);
++    g.circle(cx, cy - p(7), -p(6).max(1), LEAF);
++    Area(cx - p(12), cy + p(3), p(24), p(11)).rounded(g, p(5), LEAF);
++    label(
++        g,
++        font,
++        l,
++        "Welcome back",
++        Area(x, y + p(92), w, p(36)),
++        29.0,
++        INK,
++        true,
++    );
++    label(
++        g,
++        font,
++        l,
++        "Sign in to your Could OS workspace",
++        Area(x, y + p(128), w, p(24)),
++        14.0,
++        MUTED,
++        true,
++    );
++
++    for (target, name, hint, value) in [
++        (
++            Target::Account,
++            "Account",
++            "Username",
++            state.username.as_str(),
++        ),
++        (
++            Target::Password,
++            "Password",
++            "Enter password",
++            state.password.as_str(),
++        ),
++    ] {
++        let area = l.area(target);
++        let focused = state.focus == target && state.menu.is_none();
++        label(
++            g,
++            font,
++            l,
++            name,
++            Area(area.0, area.1 - p(23), area.2, p(20)),
++            14.0,
++            INK,
++            false,
++        );
++        area.rounded(
++            g,
++            p(12),
++            if focused {
++                LEAF
++            } else if state.failure && target == Target::Password {
++                ALERT
++            } else {
++                BORDER
++            },
++        );
++        area.inset(p(if focused { 2 } else { 1 }).max(1))
++            .rounded(g, p(10), WHITE);
++
++        // Fit the visible tail without changing the entered credentials.
++        let mut tail: Vec<_> = value.chars().rev().take(35).collect();
++        if target == Target::Password {
++            tail.fill('•');
++        }
++        let size = 16.0 * l.scale as f32;
++        let start = area.0 + p(13);
++        let available = (area.2 - p(30)).max(0) as u32;
++        let mut rendered = font.render(hint, size);
++        if !value.is_empty() {
++            loop {
++                rendered = font.render(&tail.iter().rev().collect::<String>(), size);
++                if rendered.width() <= available || tail.pop().is_none() {
++                    break;
++                }
++            }
++        }
++        rendered.draw(
++            g,
++            start,
++            area.1 + (area.3 - rendered.height() as i32) / 2,
++            if value.is_empty() { MUTED } else { INK },
++        );
++        if focused {
++            let caret = start
++                + if value.is_empty() {
++                    0
++                } else {
++                    rendered.width() as i32 + p(2)
++                };
++            g.rect(
++                caret,
++                area.1 + p(12),
++                p(1).max(1) as u32,
++                p(20).max(1) as u32,
++                LEAF,
++            );
++        }
++    }
++
++    if state.failure {
++        label(
++            g,
++            font,
++            l,
++            "Account or password is incorrect.",
++            Area(l.password.0, y + p(302), l.password.2, p(23)),
++            13.5,
++            ALERT,
++            false,
++        );
++    }
++    if state.focus == Target::SignIn && state.menu.is_none() {
++        l.signin.inset(-p(3)).rounded(g, p(15), LEAF);
++        l.signin.inset(-p(1)).rounded(g, p(13), WHITE);
++    }
++    l.signin.rounded(
++        g,
++        p(12),
++        if hovered == Some(Target::SignIn) {
++            LEAF_HOVER
++        } else {
++            LEAF
++        },
++    );
++    label(g, font, l, "Sign in", l.signin, 16.0, WHITE, true);
++    let ax = l.signin.0 + l.signin.2 - p(26);
++    let ay = l.signin.1 + l.signin.3 / 2;
++    g.line(ax - p(8), ay, ax + p(4), ay, WHITE);
++    g.lines(&[[ax, ay - p(4)], [ax + p(4), ay], [ax, ay + p(4)]], WHITE);
++
++    let (badge, _) = keymap_label(&state.keymap.active);
++    for (target, text) in [(Target::Keyboard, "Keyboard"), (Target::Power, "Power")] {
++        let area = l.area(target);
++        area.rounded(g, p(13), if state.focus == target { LEAF } else { PAPER });
++        area.inset(p(2).max(1)).rounded(
++            g,
++            p(11),
++            if hovered == Some(target) || state.menu.is_some_and(|menu| menu.owner == target) {
++                MINT
++            } else {
++                PAPER
++            },
++        );
++        if target == Target::Keyboard {
++            let chip = Area(area.0 + p(9), area.1 + p(9), p(30), p(24));
++            chip.rounded(g, p(6), MINT);
++            label(g, font, l, badge, chip, 12.0, LEAF, true);
++        } else {
++            let (cx, cy) = (area.0 + p(22), area.1 + p(22));
++            g.arc(cx, cy, p(7), 0b0011_1111, LEAF);
++            g.line(cx, cy - p(9), cx, cy, LEAF);
++        }
++        label(
++            g,
++            font,
++            l,
++            text,
++            Area(area.0 + p(46), area.1, p(78), area.3),
++            14.0,
++            INK,
++            false,
++        );
++    }
++
++    if let Some(menu) = state.menu {
++        let count = state.count(menu.owner);
++        let area = l.menu(menu.owner, count);
++        area.inset(-p(1)).rounded(g, p(16), BORDER);
++        area.rounded(g, p(15), PAPER);
++        let heading = if menu.owner == Target::Keyboard {
++            "Keyboard layout"
++        } else {
++            "Power options"
++        };
++        label(
++            g,
++            font,
++            l,
++            heading,
++            Area(area.0 + p(16), area.1 + p(5), area.2, p(26)),
++            13.0,
++            MUTED,
++            false,
++        );
++        for i in 0..count {
++            let row = l.row(area, i);
++            let selected = menu.selected == Some(i);
++            if selected || hovered == Some(Target::Row(i)) {
++                row.rounded(g, p(9), MINT);
++            }
++            if menu.owner == Target::Keyboard {
++                let id = &state.keymap.list[i];
++                let (badge, name) = keymap_label(id);
++                label(
++                    g,
++                    font,
++                    l,
++                    badge,
++                    Area(row.0 + p(5), row.1, p(37), row.3),
++                    12.0,
++                    LEAF,
++                    true,
++                );
++                label(
++                    g,
++                    font,
++                    l,
++                    name,
++                    Area(row.0 + p(45), row.1, row.2 - p(45), row.3),
++                    14.0,
++                    INK,
++                    false,
++                );
++                if id == &state.keymap.active {
++                    g.circle(row.0 + row.2 - p(13), row.1 + row.3 / 2, -p(3).max(1), LEAF);
++                }
++            } else {
++                label(
++                    g,
++                    font,
++                    l,
++                    POWER_ACTIONS[i],
++                    Area(row.0 + p(10), row.1, row.2, row.3),
++                    14.0,
++                    INK,
++                    false,
++                );
++            }
++        }
++    }
++}
+diff --git a/orbutils/src/orblogin/session_keymap.rs b/orbutils/src/orblogin/session_keymap.rs
+new file mode 100644
+index 0000000..d8bd8e1
+--- /dev/null
++++ b/orbutils/src/orblogin/session_keymap.rs
+@@ -0,0 +1,65 @@
++use std::io::{self, Read, Write};
++use std::os::fd::AsRawFd;
++use std::os::unix::net::UnixStream;
++use std::process::{Child, Command, ExitStatus, Stdio};
++use std::thread;
++use std::time::Duration;
++
++use crate::could_keymap::{CHANNEL_ENV, REJECTED, decode};
++
++pub(crate) fn prepare(command: &mut Command) -> io::Result<(UnixStream, UnixStream)> {
++    let (server, launcher) = UnixStream::pair()?;
++    server.set_nonblocking(true)?;
++    libredox::call::fcntl(launcher.as_raw_fd() as usize, syscall::F_SETFD, 0)?;
++    command.env(CHANNEL_ENV, launcher.as_raw_fd().to_string());
++    Ok((server, launcher))
++}
++
++// Called after the login process has restored its original namespace. The
++// child keeps its restricted namespace and inherits only its socket endpoint.
++pub(crate) fn wait(
++    child: &mut Child,
++    mut server: UnixStream,
++    active: &mut String,
++) -> io::Result<ExitStatus> {
++    while let Some(request) = next_request(child, &mut server)? {
++        let mut reply = REJECTED;
++        if let Some(id) = decode(request) {
++            let applied = Command::new("/usr/bin/inputd")
++                .args(["-K", id])
++                .stdin(Stdio::null())
++                .stdout(Stdio::null())
++                .stderr(Stdio::null())
++                .status()
++                .is_ok_and(|status| status.success());
++            if applied {
++                id.clone_into(active);
++                reply = request;
++            }
++        }
++        // Do not block the login process if its client stops reading.
++        if server.write_all(&[reply]).is_err() {
++            break;
++        }
++        thread::sleep(Duration::from_millis(50));
++    }
++    child.wait()
++}
++
++fn next_request(child: &mut Child, server: &mut UnixStream) -> io::Result<Option<u8>> {
++    let mut request = [0];
++    loop {
++        if child.try_wait()?.is_some() {
++            return Ok(None);
++        }
++        match server.read(&mut request) {
++            Ok(0) => return Ok(None),
++            Ok(_) => return Ok(Some(request[0])),
++            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
++                thread::sleep(Duration::from_millis(50));
++            }
++            Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
++            Err(_) => return Ok(None),
++        }
++    }
++}

@@ -1,5 +1,5 @@
-name=Could Files
+name=Files
 binary=/usr/bin/follia-files
 icon=/usr/share/icons/apps/follia-files.png
 author=Could OS
-description=Browse folders and open text files
+description=Browse folders and open files
