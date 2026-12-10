@@ -1,3 +1,6 @@
+pub mod calculator;
+pub mod preferences;
+
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -107,11 +110,20 @@ fn list(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+#[derive(Clone, Copy)]
+struct Change {
+    at: usize,
+    removed: Option<char>,
+    inserted: Option<char>,
+}
+
 pub struct Document {
     pub text: String,
     pub cursor: usize,
     pub path: Option<PathBuf>,
     saved: Option<Vec<u8>>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
 }
 
 impl Document {
@@ -121,6 +133,8 @@ impl Document {
             cursor: 0,
             path: None,
             saved: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -145,31 +159,105 @@ impl Document {
             cursor: 0,
             path: Some(path.to_path_buf()),
             saved: Some(bytes),
+            undo: Vec::new(),
+            redo: Vec::new(),
         })
     }
     pub fn dirty(&self) -> bool {
         self.saved.as_deref().unwrap_or(b"") != self.text.as_bytes()
     }
+    fn apply(&mut self, change: Change) {
+        let end = change.at + change.removed.map_or(0, char::len_utf8);
+        self.text.replace_range(
+            change.at..end,
+            change
+                .inserted
+                .map(|ch| ch.to_string())
+                .as_deref()
+                .unwrap_or(""),
+        );
+        self.cursor = change.at + change.inserted.map_or(0, char::len_utf8);
+    }
+
+    fn change(&mut self, change: Change) {
+        self.apply(change);
+        if self.undo.len() >= 512 {
+            self.undo.remove(0);
+        }
+        self.undo.push(change);
+        self.redo.clear();
+    }
+
     pub fn insert(&mut self, c: char) {
         if self.text.len() + c.len_utf8() <= MAX_TEXT_BYTES as usize {
-            self.text.insert(self.cursor, c);
-            self.cursor += c.len_utf8();
+            self.change(Change {
+                at: self.cursor,
+                removed: None,
+                inserted: Some(c),
+            });
         }
     }
+
     pub fn backspace(&mut self) {
-        if self.cursor > 0 {
-            let prev = self.text[..self.cursor]
-                .char_indices()
-                .next_back()
-                .unwrap()
-                .0;
-            self.text.drain(prev..self.cursor);
-            self.cursor = prev;
+        if let Some((at, c)) = self.text[..self.cursor].char_indices().next_back() {
+            self.change(Change {
+                at,
+                removed: Some(c),
+                inserted: None,
+            });
         }
     }
+
     pub fn delete(&mut self) {
         if let Some(c) = self.text[self.cursor..].chars().next() {
-            self.text.drain(self.cursor..self.cursor + c.len_utf8());
+            self.change(Change {
+                at: self.cursor,
+                removed: Some(c),
+                inserted: None,
+            });
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(change) = self.undo.pop() else {
+            return false;
+        };
+        self.apply(Change {
+            at: change.at,
+            removed: change.inserted,
+            inserted: change.removed,
+        });
+        self.redo.push(change);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(change) = self.redo.pop() else {
+            return false;
+        };
+        self.apply(change);
+        self.undo.push(change);
+        true
+    }
+
+    pub fn find_next(&mut self, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let next = self.text[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
+        match self.text[next..]
+            .find(query)
+            .map(|offset| next + offset)
+            .or_else(|| self.text.find(query))
+        {
+            Some(at) => {
+                self.cursor = at;
+                true
+            }
+            None => false,
         }
     }
     pub fn left(&mut self) {
@@ -369,5 +457,23 @@ mod tests {
             assert!(Document::open(&root.join("link")).is_err());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn editor_undo_redo_and_search_preserve_unicode() {
+        let mut doc = Document::new();
+        for c in "éx é".chars() {
+            doc.insert(c);
+        }
+        assert!(doc.find_next("é"));
+        assert_eq!(doc.cursor, 0);
+        doc.delete();
+        assert_eq!(doc.text, "x é");
+        assert!(doc.undo());
+        assert_eq!(doc.text, "éx é");
+        assert!(doc.redo());
+        assert_eq!(doc.text, "x é");
+        doc.insert('あ');
+        assert!(!doc.redo());
+        assert_eq!(doc.text, "あx é");
     }
 }

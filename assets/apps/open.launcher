@@ -1,0 +1,5 @@
+name=Open with
+binary=/usr/bin/follia-open
+icon=/usr/share/icons/apps/follia-open.png
+author=Could OS
+description=Choose an application for a file or folder

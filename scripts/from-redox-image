@@ -5,12 +5,13 @@ set -euo pipefail
 harddrive_sha=39658220fe69c10b2c87a25b39d0b50b60f1a3e7598a482ac14173f3234f2cbe
 live_sha=d1bcbe86dc839716699e423484a9f626398812d5cac17f2229d4c7fdc7178364
 if [[ $# != 2 && $# != 3 ]]; then
-    printf 'Usage: %s redox-desktop.{img,iso}.zst output.{img,iso} [launcher]\n' "$0" >&2
+    printf 'Usage: %s redox-desktop.{img,iso}.zst output.{img,iso} [launcher-or-session-directory]\n' "$0" >&2
     exit 2
 fi
 source_image=$1
 output_image=$2
 launcher=${3:-}
+orblogin=
 root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 asset_dir="$root_dir/assets/brand"
 for tool in sha256sum zstd redoxfs fusermount3 mountpoint awk sed; do
@@ -19,6 +20,14 @@ for tool in sha256sum zstd redoxfs fusermount3 mountpoint awk sed; do
         exit 1
     fi
 done
+if [[ -d "$launcher" ]]; then
+    orblogin="$launcher/orblogin"
+    launcher="$launcher/launcher"
+    if [[ ! -f "$orblogin" || ! -x "$orblogin" ]]; then
+        printf 'Login program is not an executable file: %s\n' "$orblogin" >&2
+        exit 1
+    fi
+fi
 if [[ -n "$launcher" && ( ! -f "$launcher" || ! -x "$launcher" ) ]]; then
     printf 'Launcher is not an executable file: %s\n' "$launcher" >&2
     exit 1
@@ -80,6 +89,10 @@ if [[ -n "$launcher" && ( ! -f "$mount_dir/usr/bin/launcher" || -L "$mount_dir/u
     printf 'Image does not have the expected launcher.\n' >&2
     exit 1
 fi
+if [[ -n "$orblogin" && ( ! -f "$mount_dir/usr/bin/orblogin" || -L "$mount_dir/usr/bin/orblogin" ) ]]; then
+    printf 'Image does not have the expected login program.\n' >&2
+    exit 1
+fi
 for target in etc/issue etc/motd; do
     sed 's/Redox OS/Could OS/g' "$mount_dir/$target" > "$tmp_dir/message"
     cat "$tmp_dir/message" > "$mount_dir/$target"
@@ -89,6 +102,9 @@ cat "$asset_dir/background.jpg" > "$mount_dir/usr/share/ui/background.jpg"
 cat "$asset_dir/start-here.png" > "$mount_dir/usr/share/icons/places/start-here.png"
 if [[ -n "$launcher" ]]; then
     cat "$launcher" > "$mount_dir/usr/bin/launcher"
+fi
+if [[ -n "$orblogin" ]]; then
+    cat "$orblogin" > "$mount_dir/usr/bin/orblogin"
 fi
 fusermount3 -u "$mount_dir"
 # Hard-linking atomically refuses to replace an existing output.

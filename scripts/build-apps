@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Build Follia applications against libraries from a Follia disk image.
 set -euo pipefail
-if [[ $# != 2 ]]; then printf 'Usage: %s follia.img output-directory\n' "$0" >&2; exit 2; fi
+setup=0
+if [[ ${1:-} == --with-setup ]]; then
+    setup=1
+    shift
+fi
+if [[ $# != 2 ]]; then printf 'Usage: %s [--with-setup] follia.img output-directory\n' "$0" >&2; exit 2; fi
 source_image=$1
 output=$2
 root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-for tool in cargo rustup clang ld.bfd redoxfs fusermount3 mountpoint grep; do
+for tool in cargo rustup clang ld.bfd redoxfs fusermount3 mountpoint grep git cmp; do
     if ! command -v "$tool" >/dev/null; then printf 'Missing tool: %s\n' "$tool" >&2; exit 1; fi
 done
 if [[ -e "$output" || -L "$output" ]]; then printf 'Output already exists: %s\n' "$output" >&2; exit 1; fi
@@ -45,7 +50,22 @@ export RUSTFLAGS='-C target-feature=-crt-static'
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 cargo build --manifest-path "$root_dir/apps/follia-suite/Cargo.toml" --locked --release --target x86_64-unknown-redox
 mkdir "$tmp_dir/apps"
-cp "$tmp_dir/target/x86_64-unknown-redox/release/follia-files" "$tmp_dir/target/x86_64-unknown-redox/release/follia-edit" "$tmp_dir/apps/"
+release_dir="$CARGO_TARGET_DIR/x86_64-unknown-redox/release"
+for app in files edit calc open settings viewer; do
+    install -m 755 -- "$release_dir/follia-$app" "$tmp_dir/apps/"
+done
+orbterm_revision=5cc7a2d8a50c3aeae4196a7b5661b5e36a23b0bb
+git init -q "$tmp_dir/orbterm"
+git -C "$tmp_dir/orbterm" fetch --depth=1 https://github.com/redox-os/orbterm.git "$orbterm_revision"
+git -C "$tmp_dir/orbterm" checkout -q --detach FETCH_HEAD
+cmp -- "$tmp_dir/orbterm/LICENSE" "$root_dir/patches/orbterm/LICENSE-MIT"
+git -C "$tmp_dir/orbterm" apply "$root_dir/patches/orbterm/could.patch"
+cargo build --manifest-path "$tmp_dir/orbterm/Cargo.toml" --locked --release --target x86_64-unknown-redox
+install -m 755 -- "$release_dir/orbterm" "$tmp_dir/apps/follia-terminal"
+if (( setup )); then
+    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --manifest-path "$root_dir/apps/could-setup/Cargo.toml" --locked --release --target x86_64-unknown-redox
+    cp "$tmp_dir/target/x86_64-unknown-redox/release/could-setup" "$tmp_dir/apps/"
+fi
 chmod 755 "$tmp_dir/apps/"*
 mv -T -n -- "$tmp_dir/apps" "$output"
 if [[ -e "$tmp_dir/apps" ]]; then printf 'Output already exists: %s\n' "$output" >&2; exit 1; fi

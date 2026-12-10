@@ -1,5 +1,5 @@
-name=Could Edit
+name=Edit
 binary=/usr/bin/follia-edit
 icon=/usr/share/icons/apps/follia-edit.png
 author=Could OS
-description=Edit UTF-8 text files
+description=Edit UTF-8 text with search and undo
